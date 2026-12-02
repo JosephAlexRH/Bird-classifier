@@ -2,13 +2,23 @@
 # Enable collection using the existing working venv and registry. No pip changes.
 set -euo pipefail
 if [[ ${EUID} -ne 0 ]]; then
-  echo "Run with sudo bash deploy/enable_pi_collection.sh [deployment-id]" >&2
+  echo "Run with sudo bash deploy/enable_pi_collection.sh [deployment-id] [-- extra server args]" >&2
   exit 1
 fi
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_USER="${SUDO_USER:-jrussell}"
 RUN_HOME="$(getent passwd "${RUN_USER}" | cut -d: -f6)"
 DEPLOYMENT_ID="${1:-feeder-test}"
+# Anything after "--" is appended to the server command line (e.g. model paths from
+# deploy/deploy_models.sh). Without it the hub runs exactly as before.
+EXTRA_ARGS=""
+if [[ $# -ge 2 && "$2" == "--" ]]; then
+  shift 2
+  for arg in "$@"; do
+    [[ "${arg}" =~ ^[A-Za-z0-9_./=:-]+$ ]] || { echo "Unsupported character in server argument: ${arg}" >&2; exit 1; }
+    EXTRA_ARGS+=" ${arg}"
+  done
+fi
 if [[ ! "${DEPLOYMENT_ID}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
   echo "Deployment ID must use only letters, numbers, underscores and hyphens." >&2
   exit 1
@@ -50,7 +60,7 @@ WorkingDirectory=${REPO_DIR}
 Environment=PYTHONUNBUFFERED=1
 ${PRELOAD_LINE}
 ExecStart=
-ExecStart=${RUN_HOME}/.venv/bin/python server/raspberry_pi_server.py --host 0.0.0.0 --port 5000 --save-dir ${RUN_HOME}/bird_images --collection-mode --deployment-id ${DEPLOYMENT_ID} --num-threads ${NUM_THREADS} --motion-poll-seconds 2 --motion-timeout-seconds 10
+ExecStart=${RUN_HOME}/.venv/bin/python server/raspberry_pi_server.py --host 0.0.0.0 --port 5000 --save-dir ${RUN_HOME}/bird_images --collection-mode --deployment-id ${DEPLOYMENT_ID} --num-threads ${NUM_THREADS} --motion-poll-seconds 2 --motion-timeout-seconds 10${EXTRA_ARGS}
 EOF
 # No fixed camera IP: retain the registry and follow camera heartbeats after DHCP changes.
 systemctl daemon-reload

@@ -37,10 +37,10 @@ try:
         sync_registry_from_heartbeat,
     )
     from .camera_dashboard_templates import PI_TABBED_DASHBOARD_HTML
-    from .capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, parse_camera_metadata
+    from .capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, iter_capture_files_newest_first, parse_camera_metadata
     from .laptop_test_server import camera_url_argument, normalize_camera_url
     from .pi_motion import MotionService
-    from .motion_crop import MotionConfig, rgb_to_gray, select_motion_crop
+    from .motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from .roi_control import ROI_CONTROL_JS
     from .fleet_monitor import FleetMonitor, register_fleet_routes
     from .hub_clock import HubClock, step_system_clock
@@ -64,10 +64,10 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
         sync_registry_from_heartbeat,
     )
     from camera_dashboard_templates import PI_TABBED_DASHBOARD_HTML
-    from capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, parse_camera_metadata
+    from capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, iter_capture_files_newest_first, parse_camera_metadata
     from laptop_test_server import camera_url_argument, normalize_camera_url
     from pi_motion import MotionService
-    from motion_crop import MotionConfig, rgb_to_gray, select_motion_crop
+    from motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from roi_control import ROI_CONTROL_JS
     from fleet_monitor import FleetMonitor, register_fleet_routes
     from hub_clock import HubClock, step_system_clock
@@ -565,6 +565,8 @@ def create_app(
                         "selected_crop": {key: bounds[key] for key in ("left", "top", "right", "bottom")},
                         "crop_source": SELECTED_CROP_SOURCE,
                     }
+                    if getattr(inference_engine, "supports_multi_crop", False) and motion_crops(motion)[1:]:
+                        kwargs["extra_crops"] = motion_crops(motion)[1:]
                 with inference_lock:
                     if not hub_settings.value["detector_enabled"]:
                         return disabled_result()
@@ -685,7 +687,10 @@ def create_app(
             **({"settings_revision": hub_settings.value["revision"]} if hub_settings.value["revision"] else {}),
             config=MotionConfig(minimum_threshold=int(hub_settings.value['motion_threshold']),
                 maximum_threshold=max(48, int(hub_settings.value['motion_threshold'])),
-                minimum_component_pixels=int(hub_settings.value['motion_minimum_area'])),
+                minimum_component_pixels=int(hub_settings.value['motion_minimum_area']),
+                maximum_regions=int(hub_settings.value['motion_max_regions'])),
+            **({"exclusions": hub_settings.camera_exclusions(camera["id"])}
+               if hub_settings.camera_exclusions(camera["id"]) else {}),
             motion_triggered=hub_settings.value['motion_triggered'],
             empty_sample_seconds=hub_settings.value['empty_sample_seconds'],
             **({"visit_tracker": visit_tracker} if visit_tracker is not None else {}),
@@ -1238,8 +1243,7 @@ def create_app(
     def latest_camera_capture(camera_id: str) -> Path | None:
         if registry.get(camera_id) is None:
             return None
-        paths = sorted(capture_files(store.root), key=lambda item: item.name, reverse=True)
-        for path in paths:
+        for path in iter_capture_files_newest_first(store.root):
             try:
                 sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
             except (OSError, UnicodeError, json.JSONDecodeError):
@@ -1275,6 +1279,42 @@ def create_app(
             limit = max(1, min(200, int(request.args.get("limit", "50"))))
         except ValueError:
             return jsonify(error="limit must be an integer"), 400
+
+        def sidecar_matches(path: Path) -> bool:
+            try:
+                sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return False
+            if camera_id and sidecar.get("camera_id") != camera_id:
+                return False
+            if camera_registry_id and sidecar.get("camera_registry_id") != camera_registry_id:
+                return False
+            return True
+
+        if request.args.get("order") == "desc":
+            # The dashboard polls this every few seconds. Walk newest first and stop at
+            # limit + 1 matches, so a sidecar is read only for frames near the page
+            # rather than for every capture on the USB drive.
+            before = request.args.get("before", "")
+            selected, has_more = [], False
+            for path in iter_capture_files_newest_first(store.root):
+                stem = path.stem
+                if before and stem >= before:
+                    continue
+                if after and stem <= after:
+                    break
+                if (camera_id or camera_registry_id) and not sidecar_matches(path):
+                    continue
+                if len(selected) == limit:
+                    has_more = True
+                    break
+                selected.append(path)
+            return jsonify(
+                captures=[capture_summary(path) for path in selected],
+                next_after=selected[-1].stem if selected else after or None,
+                next_before=selected[-1].stem if selected else None,
+                has_more=has_more,
+            )
         paths = sorted(capture_files(store.root), key=lambda item: item.name)
         if camera_id or camera_registry_id:
             filtered: list[Path] = []

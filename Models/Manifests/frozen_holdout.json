@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "params": {
+    "block_minutes": 15,
+    "buffer_seconds": 60.0,
+    "test_percent": 15.0,
+    "min_units_for_test": 3,
+    "min_species_test_share": 0.1,
+    "max_session_test_share": 0.35
+  },
+  "history": [
+    {
+      "run_utc": "2026-11-28T18:35:41Z",
+      "annotations": "D:\\Datasets\\ESP32Cam_confirmed\\bird_annotations.csv",
+      "annotations_sha256": "f3248f6883047ed9cc4666e79645e3d89c15bb33743098bcb801ee2292027a62",
+      "new_units": 133,
+      "topped_up": [
+        [
+          "American Crow",
+          "visit_20261007T194407Z_3df41ba4@20261007T2015Z",
+          18
+        ],
+        [
+          "Blue Jay",
+          "visit_20261117T141007Z_107653df@20261117T1545Z",
+          2
+        ],
+        [
+          "Blue Jay",
+          "visit_20261117T141007Z_107653df@20261117T1515Z",
+          1
+        ],
+        [
+          "Blue Jay",
+          "visit_20261117T141007Z_107653df@20261117T1945Z",
+          8
+        ],
+        [
+          "Blue Jay",
+          "visit_20261007T194407Z_3df41ba4@20261007T2000Z",
+          11
+        ],
+        [
+          "Downy Woodpecker",
+          "visit_20261028T190325Z_70d21dc8@20261028T2015Z",
+          1
+        ],
+        [
+          "Song Sparrow",
+          "visit_20261007T194407Z_3df41ba4@20261007T1930Z",
+          1
+        ],
+        [
+          "Song Sparrow",
+          "visit_20261007T163356Z_06a1bb6f@20261007T1730Z",
+          1
+        ],
+        [
+          "Song Sparrow",
+          "visit_20261007T163356Z_06a1bb6f@20261007T1700Z",
+          3
+        ],
+        [
+          "Tufted Titmouse",
+          "visit_20261117T141007Z_107653df@20261117T1915Z",
+          2
+        ],
+        [
+          "Tufted Titmouse",
+          "visit_20261117T141007Z_107653df@20261117T1715Z",
+          23
+        ]
+      ],
+      "counts": {
+        "pool": 6896,
+        "test": 1800,
+        "buffer": 263
+      }
+    }
+  ]
+}

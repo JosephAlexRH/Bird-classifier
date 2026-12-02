@@ -20,7 +20,7 @@
     }
   },
   "server_host": "birdhub.local",
-  "server_ip": "192.168.7.128",
+  "server_ip": "192.168.7.219",
   "server_port": 5000,
   "save_birds_to_sd": false,
   "pipeline": {

@@ -1,5 +1,5 @@
 param(
-    [ValidatePattern('^[a-zA-Z0-9.-]+$')][string]$PiAddress = '192.168.7.128',
+    [ValidatePattern('^[a-zA-Z0-9.-]+$')][string]$PiAddress = '',
     [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$PiUser = 'jrussell',
     [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$DeploymentId = 'garden-feeder-20261116',
     [string]$DestinationRoot = 'E:\Datasets\ESP32Cam_deployments',
@@ -12,6 +12,8 @@ param(
     [switch]$ResumeCapture
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pi_address.ps1')
+$PiAddress = Resolve-PiAddress $PiAddress   # -PiAddress wins, else birdhub.local, else the fallback IP
 $ProjectDir = Split-Path -Parent $PSScriptRoot
 $Helper = Join-Path $ProjectDir 'scripts/archive_pi_deployment.py'
 $Target = "${PiUser}@${PiAddress}"

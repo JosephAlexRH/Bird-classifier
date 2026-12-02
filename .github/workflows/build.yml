@@ -1,18 +1,19 @@
-name: Build
+name: CI
 
 on:
   push:
   pull_request:
 
 jobs:
-  build:
+  firmware:
+    name: Firmware (esp32cam + freenove_s3)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Install PlatformIO
         run: pip install -U platformio
@@ -22,3 +23,29 @@ jobs:
 
       - name: Build firmware
         run: pio run
+
+  tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r server/requirements.txt pandas pytest
+
+      # Skipped for now:
+      #   test_bbox_viewer / test_image_labeler: Tk GUI tests, need a display
+      #   test_training_manifest: its script (Notebooks/build_bird_training_manifest.py) is not in the repo
+      #   test_merge_esp32_datasets / test_render_bird_captures: out of date with their scripts
+      - name: Run tests
+        run: >
+          python -m pytest -q
+          --ignore=test/test_bbox_viewer.py
+          --ignore=test/test_image_labeler.py
+          --ignore=test/test_training_manifest.py
+          --ignore=test/test_merge_esp32_datasets.py
+          --ignore=test/test_render_bird_captures.py

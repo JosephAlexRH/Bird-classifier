@@ -21,6 +21,8 @@ except ImportError:  # NumPy fallback is covered by tests and works on minimal P
 
 MOTION_SCHEMA_VERSION = 1
 FINAL_CROP_SOURCE = "capture_motion_record.selection.final_bounds_px"
+MAXIMUM_REGIONS = 8
+MAXIMUM_EXCLUSIONS = 8
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,12 @@ class MotionConfig:
     minimum_largest_ratio: float = 1.5
     minimum_component_dimension: int = 5
     admission_seconds: float = 2.0
+    # 1 keeps the original single largest-blob selection. Above 1, every qualifying
+    # blob is grouped into up to this many crops so several birds can be boxed at once.
+    maximum_regions: int = 1
+    # Nearby blobs share one crop while their union stays within this many pixels a side,
+    # which keeps each crop close to the detector's native scale (224 px input).
+    maximum_region_size: int = 192
 
     def __post_init__(self) -> None:
         if self.background_frames < 1 or self.background_frames % 2 == 0:
@@ -49,6 +57,8 @@ class MotionConfig:
             raise ValueError("minimum_background_frames is out of range")
         if self.minimum_crop_size < 1 or not 0 <= self.margin_fraction < 1:
             raise ValueError("crop settings are invalid")
+        if not 1 <= self.maximum_regions <= MAXIMUM_REGIONS or self.maximum_region_size < 1:
+            raise ValueError("region settings are invalid")
 
     @property
     def sha256(self) -> str:
@@ -233,85 +243,201 @@ def _components(mask: np.ndarray) -> list[dict[str, int]]:
     return components
 
 
+def validate_exclusions(value: Any) -> list[dict[str, float]]:
+    """Normalized ``{x, y, width, height}`` rectangles that motion analysis ignores."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Exclusion zones must be a list of rectangles.")
+    if len(value) > MAXIMUM_EXCLUSIONS:
+        raise ValueError(f"At most {MAXIMUM_EXCLUSIONS} exclusion zones are allowed per camera.")
+    zones = []
+    for zone in value:
+        try:
+            normalized_roi_bounds(zone, 1000, 1000)
+        except ValueError as error:
+            raise ValueError(f"Invalid exclusion zone: {error}") from None
+        zones.append({key: float(zone[key]) for key in ("x", "y", "width", "height")})
+    return zones
+
+
+def exclusion_bounds(exclusions: Any, width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """Pixel rectangles (half-open) covered by the exclusion zones."""
+    return [normalized_roi_bounds(zone, width, height) for zone in validate_exclusions(exclusions)]
+
+
+def _region_cover(boxes: list[list[float]], maximum_size: int) -> list[list[float]]:
+    """Greedily merge blob boxes [l, t, r, b, area, count, score] while the union fits maximum_size.
+
+    Regions come back best score first. A blob's score is its area times its fill ratio, so a
+    compact patch (a bird) outranks a larger but sparse one (swaying leaves, wires, edges).
+    """
+    regions = [list(box) for box in boxes]
+    merged = True
+    while merged and len(regions) > 1:
+        merged = False
+        for i in range(len(regions)):
+            for j in range(i + 1, len(regions)):
+                a, b = regions[i], regions[j]
+                left, top = min(a[0], b[0]), min(a[1], b[1])
+                right, bottom = max(a[2], b[2]), max(a[3], b[3])
+                if max(right - left, bottom - top) <= maximum_size:
+                    regions[i] = [left, top, right, bottom, a[4] + b[4], a[5] + b[5], a[6] + b[6]]
+                    del regions[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return sorted(regions, key=lambda region: region[6], reverse=True)
+
+
+def _contained_fraction(inner: tuple[int, int, int, int], outer: tuple[int, int, int, int]) -> float:
+    width = max(0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    height = max(0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    area = max(1, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+    return width * height / area
+
+
 def select_motion_crop(
     gray: np.ndarray,
     background: np.ndarray | None,
     static_roi: Any,
     config: MotionConfig = MotionConfig(),
     pixel_thresholds: np.ndarray | None = None,
+    exclusions: Any = None,
 ) -> dict[str, Any]:
-    """Return a dynamic largest-blob crop or a strict static-ROI fallback."""
+    """Return motion crops or a strict static-ROI fallback.
+
+    With ``config.maximum_regions == 1`` this is the original single largest-blob
+    selector. Above 1, every qualifying blob is grouped into crops (largest motion
+    first) and recorded under ``regions``; ``selection`` is always the first crop.
+    ``exclusions`` (normalized rectangles) are removed from the analysed area.
+    """
     gray = validate_gray(gray)
     height, width = gray.shape
     roi_bounds = normalized_roi_bounds(static_roi, width, height)
+    excluded = exclusion_bounds(exclusions, width, height)
+    multi = config.maximum_regions > 1
     fallback_reason = "background_warming" if background is None else None
     detection: dict[str, Any] = {"status": "fallback", "reason": fallback_reason}
     tight_bounds: tuple[int, int, int, int] | None = None
+    regions: list[dict[str, Any]] = []
+    regions_dropped = 0
     if background is not None:
         background = validate_gray(background)
         if background.shape != gray.shape:
             fallback_reason = "background_shape_mismatch"
         else:
+            left, top, right, bottom = roi_bounds
+            search = np.zeros(gray.shape, dtype=bool)
+            search[top:bottom, left:right] = True
+            for zone_left, zone_top, zone_right, zone_bottom in excluded:
+                search[zone_top:zone_bottom, zone_left:zone_right] = False
+            search_area = int(search.sum()) if excluded else (right - left) * (bottom - top)
             current_blur, background_blur = _blur(gray), _blur(background)
             signed = current_blur.astype(np.int16) - background_blur.astype(np.int16)
-            left, top, right, bottom = roi_bounds
-            roi_signed = signed[top:bottom, left:right]
-            global_shift = float(np.median(roi_signed))
-            residual = np.abs(signed.astype(np.float32) - global_shift)
-            sigma = float(1.4826 * np.median(np.abs(roi_signed.astype(np.float32) - global_shift)))
-            raw_threshold = max(config.minimum_threshold, int(math.ceil(config.noise_multiplier * sigma)))
-            if raw_threshold > config.maximum_threshold:
-                fallback_reason = "excessive_noise"
+            roi_signed = signed[search] if excluded else signed[top:bottom, left:right]
+            if search_area == 0:
+                fallback_reason = "analysis_area_excluded"
             else:
-                thresholds = raw_threshold
-                if pixel_thresholds is not None:
-                    if pixel_thresholds.shape != gray.shape or pixel_thresholds.dtype != np.uint8:
-                        raise ValueError('Background noise map shape or dtype does not match frame')
-                    thresholds = np.maximum(raw_threshold, pixel_thresholds)
-                mask = residual >= thresholds
-                search = np.zeros_like(mask)
-                search[top:bottom, left:right] = True
-                mask = _binary_morphology(mask & search) & search
-                components = sorted(_components(mask), key=lambda item: item["area"], reverse=True)
-                foreground = int(mask.sum())
-                search_area = (right - left) * (bottom - top)
-                detection.update({
-                    "threshold": raw_threshold, "noise_sigma": sigma, "global_shift": global_shift,
-                    'calibrated_pixel_thresholds': pixel_thresholds is not None,
-                    "changed_pixels": foreground, "component_count": len(components),
-                })
-                if not components or foreground == 0:
-                    fallback_reason = "no_changed_blob"
-                elif foreground > config.maximum_foreground_fraction * search_area:
-                    fallback_reason = "broad_scene_change"
+                global_shift = float(np.median(roi_signed))
+                residual = np.abs(signed.astype(np.float32) - global_shift)
+                sigma = float(1.4826 * np.median(np.abs(roi_signed.astype(np.float32) - global_shift)))
+                raw_threshold = max(config.minimum_threshold, int(math.ceil(config.noise_multiplier * sigma)))
+                if raw_threshold > config.maximum_threshold:
+                    fallback_reason = "excessive_noise"
                 else:
-                    largest = components[0]
-                    second_area = components[1]["area"] if len(components) > 1 else 0
-                    box_area = (largest["right"] - largest["left"]) * (largest["bottom"] - largest["top"])
-                    border_touches = sum((largest["left"] <= left, largest["top"] <= top,
-                                          largest["right"] >= right, largest["bottom"] >= bottom))
-                    minimum_area = max(config.minimum_component_pixels, int(math.ceil(config.minimum_component_fraction * search_area)))
-                    clear = (
-                        largest["area"] >= minimum_area
-                        and largest["area"] <= config.maximum_component_fraction * search_area
-                        and largest["right"] - largest["left"] >= config.minimum_component_dimension
-                        and largest["bottom"] - largest["top"] >= config.minimum_component_dimension
-                        and largest["area"] / box_area >= config.minimum_fill_ratio
-                        and largest["area"] / foreground >= config.minimum_dominance
-                        and (second_area == 0 or largest["area"] / second_area >= config.minimum_largest_ratio)
-                        and border_touches < 3
-                    )
-                    if clear:
-                        tight_bounds = (largest["left"], largest["top"], largest["right"], largest["bottom"])
-                        fallback_reason = None
-                        detection.update({"status": "clear_blob", "reason": None, "largest": largest, "second_area": second_area})
+                    thresholds = raw_threshold
+                    if pixel_thresholds is not None:
+                        if pixel_thresholds.shape != gray.shape or pixel_thresholds.dtype != np.uint8:
+                            raise ValueError('Background noise map shape or dtype does not match frame')
+                        thresholds = np.maximum(raw_threshold, pixel_thresholds)
+                    mask = residual >= thresholds
+                    mask = _binary_morphology(mask & search) & search
+                    components = sorted(_components(mask), key=lambda item: item["area"], reverse=True)
+                    foreground = int(mask.sum())
+                    detection.update({
+                        "threshold": raw_threshold, "noise_sigma": sigma, "global_shift": global_shift,
+                        'calibrated_pixel_thresholds': pixel_thresholds is not None,
+                        "changed_pixels": foreground, "component_count": len(components),
+                    })
+                    if excluded:
+                        detection["analysed_pixels"] = search_area
+                    minimum_area = max(config.minimum_component_pixels,
+                                       int(math.ceil(config.minimum_component_fraction * search_area)))
+                    if not components or foreground == 0:
+                        fallback_reason = "no_changed_blob"
+                    elif foreground > config.maximum_foreground_fraction * search_area:
+                        fallback_reason = "broad_scene_change"
+                    elif multi:
+                        qualifying = [
+                            [c["left"], c["top"], c["right"], c["bottom"], c["area"], 1,
+                             c["area"] ** 2 / ((c["right"] - c["left"]) * (c["bottom"] - c["top"]))]
+                            for c in components
+                            if c["area"] >= minimum_area
+                            and c["right"] - c["left"] >= config.minimum_component_dimension
+                            and c["bottom"] - c["top"] >= config.minimum_component_dimension
+                            and c["area"] / ((c["right"] - c["left"]) * (c["bottom"] - c["top"])) >= config.minimum_fill_ratio
+                        ]
+                        detection["qualifying_components"] = len(qualifying)
+                        if not qualifying:
+                            fallback_reason = "below_minimum_area"
+                        else:
+                            for blob in _region_cover(qualifying, config.maximum_region_size):
+                                blob_bounds = (blob[0], blob[1], blob[2], blob[3])
+                                final = final_crop_bounds(blob_bounds, width, height,
+                                                          margin_fraction=config.margin_fraction,
+                                                          minimum_size=config.minimum_crop_size)
+                                # A small blob already inside a larger crop needs no crop of its own.
+                                if any(_contained_fraction(blob_bounds, _crop_tuple(r["final_bounds_px"])) >= 0.999
+                                       for r in regions):
+                                    continue
+                                if len(regions) >= config.maximum_regions:
+                                    regions_dropped += 1
+                                    continue
+                                regions.append({
+                                    "final_bounds_px": _bounds_dict(final),
+                                    "blob_bounds_px": _bounds_dict(blob_bounds),
+                                    "changed_pixels": int(blob[4]),
+                                    "component_count": int(blob[5]),
+                                    "score": round(float(blob[6]), 1),
+                                })
+                            tight_bounds = _crop_tuple(regions[0]["blob_bounds_px"])
+                            fallback_reason = None
+                            detection.update({"status": "clear_blob", "reason": None,
+                                              "largest": {**components[0]},
+                                              "second_area": components[1]["area"] if len(components) > 1 else 0,
+                                              "region_count": len(regions), "regions_dropped": regions_dropped})
                     else:
-                        fallback_reason = "ambiguous_blob"
+                        largest = components[0]
+                        second_area = components[1]["area"] if len(components) > 1 else 0
+                        box_area = (largest["right"] - largest["left"]) * (largest["bottom"] - largest["top"])
+                        border_touches = sum((largest["left"] <= left, largest["top"] <= top,
+                                              largest["right"] >= right, largest["bottom"] >= bottom))
+                        clear = (
+                            largest["area"] >= minimum_area
+                            and largest["area"] <= config.maximum_component_fraction * search_area
+                            and largest["right"] - largest["left"] >= config.minimum_component_dimension
+                            and largest["bottom"] - largest["top"] >= config.minimum_component_dimension
+                            and largest["area"] / box_area >= config.minimum_fill_ratio
+                            and largest["area"] / foreground >= config.minimum_dominance
+                            and (second_area == 0 or largest["area"] / second_area >= config.minimum_largest_ratio)
+                            and border_touches < 3
+                        )
+                        if clear:
+                            tight_bounds = (largest["left"], largest["top"], largest["right"], largest["bottom"])
+                            fallback_reason = None
+                            detection.update({"status": "clear_blob", "reason": None, "largest": largest, "second_area": second_area})
+                        else:
+                            fallback_reason = "ambiguous_blob"
     selected_bounds = tight_bounds or roi_bounds
-    final_bounds = final_crop_bounds(
-        selected_bounds, width, height,
-        margin_fraction=config.margin_fraction, minimum_size=config.minimum_crop_size,
-    )
+    if regions:
+        final_bounds = _crop_tuple(regions[0]["final_bounds_px"])
+    else:
+        final_bounds = final_crop_bounds(
+            selected_bounds, width, height,
+            margin_fraction=config.margin_fraction, minimum_size=config.minimum_crop_size,
+        )
     source = "dynamic_motion_blob" if tight_bounds else "static_roi_fallback"
     detection["status"] = "clear_blob" if tight_bounds else "fallback"
     detection["reason"] = fallback_reason
@@ -330,9 +456,33 @@ def select_motion_crop(
             "minimum_size_px": config.minimum_crop_size,
         },
     }
+    if multi:
+        record["producer"]["version"] = 2
+        record["regions"] = regions
+        record["regions_policy"] = {"maximum_regions": config.maximum_regions,
+                                    "maximum_region_size_px": config.maximum_region_size,
+                                    "order": "area_times_fill_descending", "dropped": regions_dropped}
+    if excluded:
+        record["exclusions"] = {"normalized": validate_exclusions(exclusions),
+                                "pixel_bounds": [_bounds_dict(zone) for zone in excluded]}
     canonical = json.dumps(record["selection"], sort_keys=True, separators=(",", ":")).encode()
     record["crop_id"] = hashlib.sha256(canonical).hexdigest()
     return record
+
+
+def motion_crops(motion: dict[str, Any]) -> list[dict[str, int]]:
+    """Every detector crop a motion record asks for, primary first, as left/top/right/bottom."""
+    keys = ("left", "top", "right", "bottom")
+    crops = [{key: int(motion["selection"]["final_bounds_px"][key]) for key in keys}]
+    for region in motion.get("regions") or []:
+        crop = {key: int(region["final_bounds_px"][key]) for key in keys}
+        if crop not in crops:
+            crops.append(crop)
+    return crops
+
+
+def _crop_tuple(bounds: dict[str, int]) -> tuple[int, int, int, int]:
+    return int(bounds["left"]), int(bounds["top"]), int(bounds["right"]), int(bounds["bottom"])
 
 
 def _bounds_dict(bounds: tuple[int, int, int, int]) -> dict[str, int]:

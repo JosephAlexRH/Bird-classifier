@@ -862,6 +862,67 @@ def decode_detector_outputs(
     return detections
 
 
+
+# Two boxes from different crops whose overlap covers this much of the smaller box are one bird
+# (a crop edge can cut a bird, leaving a partial box inside the other crop's full box).
+CROSS_CROP_CONTAINMENT = 0.8
+
+
+def merge_crop_detections(
+    per_crop: Sequence[list[dict[str, Any]]], nms_iou: float, max_detections: int
+) -> list[dict[str, Any]]:
+    """Merge full-frame detections from several crops: best score first, de-duplicated.
+
+    Within one crop the decoder already applied NMS. Across crops a box is dropped when its IoU
+    with a kept box reaches ``nms_iou`` or most of the smaller box lies inside the kept one.
+    Each detection records the index of the crop it came from.
+    """
+    candidates = [{**detection, "crop_index": index}
+                  for index, detections in enumerate(per_crop) for detection in detections]
+    candidates.sort(key=lambda detection: -float(detection["score"]))
+    kept: list[dict[str, Any]] = []
+    for candidate in candidates:
+        box = np.asarray(_box_tuple(candidate["box"]), dtype=np.float32)
+        duplicate = False
+        for other in kept:
+            if other["crop_index"] == candidate["crop_index"]:
+                continue
+            other_box = np.asarray(_box_tuple(other["box"]), dtype=np.float32)
+            if float(_box_iou_array(box, other_box[np.newaxis, :])[0]) >= nms_iou:
+                duplicate = True
+                break
+            overlap = np.maximum(0.0, np.minimum(box[2:], other_box[2:]) - np.maximum(box[:2], other_box[:2])).prod()
+            smaller = min(np.maximum(0.0, box[2:] - box[:2]).prod(), np.maximum(0.0, other_box[2:] - other_box[:2]).prod())
+            if smaller > 0 and overlap / smaller >= CROSS_CROP_CONTAINMENT:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(candidate)
+            if len(kept) >= max_detections:
+                break
+    return kept
+
+
+def drop_excluded_detections(
+    detections: list[dict[str, Any]], exclude_regions: Sequence[Any] | None
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove detections whose box centre lies in an excluded pixel rectangle."""
+    if not exclude_regions:
+        return detections, 0
+    zones = []
+    for zone in exclude_regions:
+        if isinstance(zone, dict):
+            zone = (zone["left"], zone["top"], zone["right"], zone["bottom"])
+        zones.append(tuple(float(value) for value in zone))
+    kept = []
+    for detection in detections:
+        left, top, right, bottom = _box_tuple(detection["box"])
+        center_x, center_y = (left + right) / 2, (top + bottom) / 2
+        if any(z[0] <= center_x < z[2] and z[1] <= center_y < z[3] for z in zones):
+            continue
+        kept.append(detection)
+    return kept, len(detections) - len(kept)
+
 # ---- Bird-centred species crops ------------------------------------------------------------
 
 
@@ -1268,6 +1329,8 @@ class BirdInferenceEngine:
 
     # infer() accepts box_filter / empty_reference_crop (see server/static_boxes.py).
     supports_static_boxes = True
+    # The detector path accepts extra_crops (several motion regions) and exclude_regions.
+    supports_multi_crop = True
 
     def __init__(
         self,
@@ -1544,6 +1607,8 @@ class BirdInferenceEngine:
         crop_source: str | None = None,
         box_filter: Callable[[list[dict[str, Any]]], tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
         empty_reference_crop: Any | None = None,
+        extra_crops: Sequence[Any] | None = None,
+        exclude_regions: Sequence[Any] | None = None,
     ) -> dict[str, Any]:
         """Infer one capture, optionally using its normalized motion ROI.
 
@@ -1552,6 +1617,11 @@ class BirdInferenceEngine:
         ``empty_reference_crop``: if the frame is confidently empty, also localise this crop
         and record the boxes under ``localizer`` with role ``empty_reference``, so the caller
         can learn where the localiser fires on scenery.
+
+        Detector contracts only: ``extra_crops`` are further crops (same pixel format as
+        ``selected_crop``) the detector also runs on, one invocation each; their boxes are merged
+        with the primary crop's in full-frame pixels. Detections centred inside any
+        ``exclude_regions`` pixel rectangle are dropped before the bird decision.
 
         Crop-aware is-bird contracts require both keyword arguments.  The species
         model intentionally remains a whole-frame letterbox model: its training
@@ -1573,27 +1643,43 @@ class BirdInferenceEngine:
             left, crop_top, right, bottom = validate_selected_crop(
                 selected_crop, int(rgb.shape[1]), int(rgb.shape[0])
             )
-            detector_rgb = rgb[crop_top:bottom, left:right]
-            detector_pixels = letterbox_array(
-                detector_rgb,
-                self.detector.image_size,
-                padding_value=self.detector_contract.padding_value,
-            )
+            crops = [(left, crop_top, right, bottom)]
+            for extra in extra_crops or ():
+                bounds = validate_selected_crop(extra, int(rgb.shape[1]), int(rgb.shape[0]))
+                if bounds not in crops:
+                    crops.append(bounds)
             species_pixels = (letterbox_array(rgb, self.species.image_size)
                               if self.species is not None and self.species_contract is None else None)
             preprocess_ms = (time.perf_counter() - preprocess_started) * 1000
 
-            detector_started = time.perf_counter()
-            outputs = self.detector.predict(detector_pixels)
             box_position = int(self.detector_contract.box_spec["output_position"])
             score_position = int(self.detector_contract.score_spec["output_position"])
-            detections = decode_detector_outputs(
-                outputs[box_position],
-                outputs[score_position],
-                self.detector_contract,
-                (left, crop_top, right, bottom),
-            )
-            detector_ms = (time.perf_counter() - detector_started) * 1000
+            detector_ms = 0.0
+            per_crop: list[list[dict[str, Any]]] = []
+            for crop_left, top_edge, crop_right, bottom_edge in crops:
+                letterbox_started = time.perf_counter()
+                detector_pixels = letterbox_array(
+                    rgb[top_edge:bottom_edge, crop_left:crop_right],
+                    self.detector.image_size,
+                    padding_value=self.detector_contract.padding_value,
+                )
+                detector_started = time.perf_counter()
+                preprocess_ms += (detector_started - letterbox_started) * 1000
+                outputs = self.detector.predict(detector_pixels)
+                per_crop.append(decode_detector_outputs(
+                    outputs[box_position],
+                    outputs[score_position],
+                    self.detector_contract,
+                    (crop_left, top_edge, crop_right, bottom_edge),
+                ))
+                detector_ms += (time.perf_counter() - detector_started) * 1000
+            if len(crops) == 1:
+                detections = per_crop[0]
+            else:
+                detections = merge_crop_detections(
+                    per_crop, self.detector_contract.nms_iou,
+                    self.detector_contract.max_detections * len(crops))
+            detections, excluded_count = drop_excluded_detections(detections, exclude_regions)
             top_detection = detections[0] if detections else None
             bird_probability = float(top_detection["score"]) if top_detection is not None else 0.0
             is_bird = bird_probability >= self.bird_threshold
@@ -1650,6 +1736,12 @@ class BirdInferenceEngine:
                     "box": top_detection["box"] if top_detection is not None else None,
                     "decision": bool(is_bird),
                     "detections": detections,
+                    **({"crops": [
+                        {"pixel_bounds": {"left": c[0], "top": c[1], "right": c[2], "bottom": c[3]},
+                         "top_score": float(found[0]["score"]) if found else 0.0,
+                         "candidates": len(found)}
+                        for c, found in zip(crops, per_crop)]} if len(crops) > 1 else {}),
+                    **({"excluded_detections": excluded_count} if exclude_regions else {}),
                 },
                 "guess": species_top[0]["label"] if species_top else None,
                 "species_probability": species_top[0]["probability"] if species_top else None,

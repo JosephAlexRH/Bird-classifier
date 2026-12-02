@@ -781,7 +781,9 @@ wheel from `requirements.txt`; no hand-built runtime or libatomic preload.
 Camera identities, ROIs and dashboard settings live on the USB drive
 (`cameras.json`, `fleet.json`, `hub_settings.json`) and come across with it.
 Cameras find the new board as `birdhub.local`; from Windows use
-`-PiAddress birdhub.local` (or its IP) with the PowerShell scripts.
+`-PiAddress birdhub.local` (or its IP) with the PowerShell scripts. Without `-PiAddress`, the
+deploy scripts look up `birdhub.local` and fall back to the IP in `deploy/pi_address.ps1`
+(`deploy/pi_address.sh` for the bash scripts); update that fallback if the Pi's address changes.
 
 ## Detector-only field collection and Pi review
 
@@ -819,7 +821,7 @@ From Windows, the prepared updater backs up Pi server code, copies the changed
 files, and enables a systemd override using the **existing** `~/.venv` and models:
 
 ```powershell
-.\deploy\update_pi_collection.ps1 -PiAddress 192.168.7.128 -DeploymentId garden-feeder-20261116
+.\deploy\update_pi_collection.ps1 -DeploymentId garden-feeder-20261116
 ```
 
 It requires the existing `birdhub.service`, SSH authentication and sudo. It does
@@ -846,7 +848,7 @@ and **Settings** share one camera selection and visual layout. Old `/fleet` and
 Settings). To access the same review interface through the laptop proxy, run:
 
 ```powershell
-python .\server\laptop_test_server.py --pi-url http://192.168.7.128:5000 --no-advertise
+python .\server\laptop_test_server.py --pi-url http://birdhub.local:5000 --no-advertise
 ```
 
 Open the Pi section on the laptop overview, then **Open collection monitor &

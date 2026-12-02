@@ -8,15 +8,20 @@ from pathlib import Path
 
 try:
     from .collection import write_review_record
+    from .motion_crop import MAXIMUM_REGIONS, validate_exclusions
 except ImportError:
     from collection import write_review_record
+    from motion_crop import MAXIMUM_REGIONS, validate_exclusions
+
+CAMERA_FIELDS = {"capture_enabled", "exclusions"}
 
 
 class HubSettings:
     BOOL_FIELDS = {"capture_enabled", "collection_mode", "detector_enabled", "species_enabled", "motion_localization_enabled", "motion_triggered"}
     NUMERIC_LIMITS = {'poll_seconds': (.25, 3600), 'detector_threshold': (0, 1),
                       'motion_threshold': (1, 128), 'motion_minimum_area': (1, 1000000),
-                      'empty_sample_seconds': (0, 86400)}
+                      'empty_sample_seconds': (0, 86400), 'motion_max_regions': (1, MAXIMUM_REGIONS)}
+    WHOLE_NUMBERS = ('motion_threshold', 'motion_minimum_area', 'motion_max_regions')
 
     def __init__(self, path: Path, defaults: dict):
         self.path = path
@@ -25,7 +30,8 @@ class HubSettings:
             "motion_localization_enabled": True, "poll_seconds": 2.0,
             "detector_threshold": .5, "per_camera": {}, **defaults}
         self.value.update({'motion_triggered': True, 'motion_threshold': 20,
-                           'motion_minimum_area': 100, 'empty_sample_seconds': 300})
+                           'motion_minimum_area': 100, 'empty_sample_seconds': 300,
+                           'motion_max_regions': 4})
         self.value.update(defaults)
         if path.is_file():
             loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -35,8 +41,12 @@ class HubSettings:
             proposed = self.propose(patch, validate_combination=False)
             cameras = loaded.get("per_camera", {})
             if not isinstance(cameras, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
-                or set(v) - {"capture_enabled"} or type(v.get("capture_enabled")) is not bool for k, v in cameras.items()):
+                or not v or set(v) - CAMERA_FIELDS
+                or ("capture_enabled" in v and type(v["capture_enabled"]) is not bool) for k, v in cameras.items()):
                 raise ValueError("Invalid per-camera capture settings")
+            for entry in cameras.values():
+                if "exclusions" in entry:
+                    entry["exclusions"] = validate_exclusions(entry["exclusions"])
             revision = loaded.get("revision", 0)
             if type(revision) is not int or revision < 0:
                 raise ValueError("Invalid hub settings revision")
@@ -51,9 +61,23 @@ class HubSettings:
             raise ValueError("Supply settings to change.")
         result = self.snapshot()
         if camera_id is not None:
-            if set(patch) != {"capture_enabled"} or type(patch["capture_enabled"]) is not bool:
+            if set(patch) - CAMERA_FIELDS:
+                raise ValueError("Per-camera settings accept capture_enabled and exclusions.")
+            if "capture_enabled" in patch and type(patch["capture_enabled"]) is not bool:
                 raise ValueError("Per-camera settings accept capture_enabled: true or false.")
-            result["per_camera"][camera_id] = dict(patch)
+            entry = dict(result["per_camera"].get(camera_id, {}))
+            if "capture_enabled" in patch:
+                entry["capture_enabled"] = patch["capture_enabled"]
+            if "exclusions" in patch:
+                zones = validate_exclusions(patch["exclusions"])
+                if zones:
+                    entry["exclusions"] = zones
+                else:
+                    entry.pop("exclusions", None)
+            if entry:
+                result["per_camera"][camera_id] = entry
+            else:
+                result["per_camera"].pop(camera_id, None)
         else:
             allowed = self.BOOL_FIELDS | set(self.NUMERIC_LIMITS)
             if set(patch) - allowed:
@@ -66,7 +90,7 @@ class HubSettings:
                     low, high = self.NUMERIC_LIMITS[key]
                     if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
                         raise ValueError(f"{key} must be between {low} and {high}.")
-                    if key in ('motion_threshold', 'motion_minimum_area') and int(value) != value:
+                    if key in self.WHOLE_NUMBERS and int(value) != value:
                         raise ValueError(f'{key} must be a whole number.')
                 result[key] = value
         if validate_combination:
@@ -85,3 +109,6 @@ class HubSettings:
 
     def camera_running(self, camera_id):
         return self.value["capture_enabled"] and self.value["per_camera"].get(camera_id, {}).get("capture_enabled", True)
+
+    def camera_exclusions(self, camera_id):
+        return copy.deepcopy(self.value["per_camera"].get(camera_id, {}).get("exclusions", []))

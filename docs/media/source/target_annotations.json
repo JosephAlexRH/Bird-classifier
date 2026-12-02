@@ -1,0 +1,69 @@
+{
+ "note": "Hand-drawn boxes and labels illustrating the TARGET output (multi-bird tracking + per-bird species). Not model predictions.",
+ "frames": [
+  {
+   "image": "capture_20261128T151927_768458Z_f06281cc.jpg",
+   "time_utc": "15:19:27",
+   "birds": [
+    {
+     "track": 1,
+     "species": "House Sparrow",
+     "box": [
+      291,
+      322,
+      319,
+      392
+     ]
+    },
+    {
+     "track": 2,
+     "species": "House Sparrow",
+     "box": [
+      355,
+      328,
+      400,
+      355
+     ]
+    }
+   ]
+  },
+  {
+   "image": "capture_20261128T151929_611526Z_57c3e4bf.jpg",
+   "time_utc": "15:19:29",
+   "birds": [
+    {
+     "track": 1,
+     "species": "House Sparrow",
+     "box": [
+      297,
+      322,
+      325,
+      392
+     ]
+    },
+    {
+     "track": 2,
+     "species": "House Sparrow",
+     "box": [
+      355,
+      328,
+      400,
+      355
+     ]
+    },
+    {
+     "track": 3,
+     "species": "Tufted Titmouse",
+     "box": [
+      0,
+      70,
+      155,
+      157
+     ],
+     "new": true
+    }
+   ]
+  }
+ ],
+ "caption": "Captured on an ESP32-S3 with an OV5640 camera."
+}

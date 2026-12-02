@@ -140,7 +140,10 @@ def export_bird_crops(image_path: Path, inference: dict[str, Any], *, reviewed: 
         destination = directory / f"{image_path.stem}_bird_{index:02d}.png"
         temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            Image.fromarray(rgb[top:bottom, left:right]).save(temporary, format="PNG")
+            with temporary.open("wb") as output:
+                Image.fromarray(rgb[top:bottom, left:right]).save(output, format="PNG")
+                output.flush()
+                os.fsync(output.fileno())
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)

@@ -197,7 +197,10 @@ class FleetMonitor:
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.state_file.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"cameras": self._cameras}, indent=1), encoding="utf-8")
+            with temporary.open("w", encoding="utf-8") as output:
+                output.write(json.dumps({"cameras": self._cameras}, indent=1))
+                output.flush()
+                os.fsync(output.fileno())  # else a power cut can leave a 0-byte file
             os.replace(temporary, self.state_file)
         except OSError:
             pass  # Health tracking must never break image uploads.

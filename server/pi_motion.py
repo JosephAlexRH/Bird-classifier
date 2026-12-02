@@ -33,6 +33,9 @@ try:
         MotionConfig,
         RunningMedianBackground,
         final_crop_bounds,
+        exclusion_bounds,
+        motion_crops,
+        validate_exclusions,
         normalized_roi_bounds,
         rgb_to_gray,
         select_motion_crop,
@@ -58,6 +61,9 @@ except ImportError:  # Direct execution support.
         MotionConfig,
         RunningMedianBackground,
         final_crop_bounds,
+        exclusion_bounds,
+        motion_crops,
+        validate_exclusions,
         normalized_roi_bounds,
         rgb_to_gray,
         select_motion_crop,
@@ -119,6 +125,7 @@ class MotionService:
         visit_tracker: "VisitTracker | None" = None,
         static_box_filter: bool = True,
         empty_reference_seconds: float = DEFAULT_REFERENCE_INTERVAL_SECONDS,
+        exclusions: list[dict[str, float]] | None = None,
     ) -> None:
         if poll_seconds <= 0 or timeout_seconds <= 0:
             raise ValueError("Motion polling interval and timeout must be positive")
@@ -132,6 +139,9 @@ class MotionService:
         self.poll_seconds = float(poll_seconds)
         self.timeout_seconds = float(timeout_seconds)
         self.config = config
+        # Normalized rectangles (street, sky, a neighbour's drive) that motion analysis ignores
+        # and in which detector boxes are discarded.
+        self.exclusions = validate_exclusions(exclusions)
         self.fetcher = fetcher
         self.camera_lock = camera_lock or threading.Lock()
         self.inference_lock = inference_lock or threading.Lock()
@@ -196,6 +206,13 @@ class MotionService:
                 "selected_crop": {key: bounds[key] for key in ("left", "top", "right", "bottom")},
                 "crop_source": SELECTED_CROP_SOURCE,
             }
+            if getattr(self.engine, "supports_multi_crop", False):
+                extra = motion_crops(motion)[1:]
+                if extra:
+                    kwargs["extra_crops"] = extra
+                if self.exclusions and frame_shape is not None:
+                    kwargs["exclude_regions"] = exclusion_bounds(
+                        self.exclusions, int(frame_shape[1]), int(frame_shape[0]))
             if self.static_boxes is not None and getattr(self.engine, "supports_static_boxes", False):
                 camera = self.camera_id or ""
                 memory = self.static_boxes
@@ -319,7 +336,8 @@ class MotionService:
                 return result
             background_before = self.background.median()
             motion = select_motion_crop(gray, background_before if self.motion_localization_enabled else None,
-                                        static_roi, self.config, pixel_thresholds=self.background.pixel_thresholds)
+                                        static_roi, self.config, pixel_thresholds=self.background.pixel_thresholds,
+                                        exclusions=self.exclusions)
             if not self.motion_localization_enabled:
                 motion["selection"]["fallback_reason"] = "motion_localization_disabled"
                 motion["detection"]["reason"] = "motion_localization_disabled"
@@ -624,6 +642,8 @@ class MotionService:
                 'empty_sample_seconds': self.empty_sample_seconds,
                 'motion_threshold': self.config.minimum_threshold,
                 'motion_minimum_area': self.config.minimum_component_pixels,
+                'motion_max_regions': self.config.maximum_regions,
+                'exclusion_zones': len(self.exclusions),
                 "species_enabled": getattr(self.engine, "species", None) is not None,
                 "poll_seconds": self.poll_seconds}
 

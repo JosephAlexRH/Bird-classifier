@@ -234,7 +234,7 @@ Config cfg = {
     {static_cast<int>(FRAMESIZE_VGA), 10, 20000000},
     10,
     static_cast<int>(FRAMESIZE_VGA),
-    "192.168.7.128",  // current Pi LAN fallback; birdhub.local is preferred
+    "192.168.7.219",  // current Pi LAN fallback; birdhub.local is preferred
     5000,
     false, // camera-side confirmed-bird saving is opt-in; Pi owns collection
     0.80f,

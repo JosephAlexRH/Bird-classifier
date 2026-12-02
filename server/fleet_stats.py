@@ -198,6 +198,8 @@ class FleetStats:
             fd, temporary = tempfile.mkstemp(prefix=".fleet_stats.", suffix=".tmp", dir=self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())  # else a power cut can leave a 0-byte file
             os.replace(temporary, self.path)
         except OSError:
             with self._lock:

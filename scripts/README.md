@@ -129,6 +129,22 @@ python scripts/backup_pi_usb.py \
 
 Use `--check-only` to validate the mounted volume without copying data.
 
+### `check_captures.py`
+
+Read-only check of a capture tree after a power cut or unclean shutdown. It
+flags empty or all-zero files, JPEGs missing the SOI/EOI markers, CSV/log files
+with a partly written last line, unparseable JSON, and SQLite files that fail
+`integrity_check`, then lists the newest files (the ones most at risk). Stdlib
+only; `--decode` also fully decodes JPEGs with Pillow. Exits 1 if anything is
+flagged. Run a filesystem check first (`fsck.exfat -n` / `e2fsck -fn`).
+
+```bash
+python3 ~/birdserver/scripts/check_captures.py ~/bird_images --decode --latest 30
+python3 ~/birdserver/scripts/check_captures.py /mnt/bird-backup --latest 30
+```
+
+`deploy/update_pi_collection.ps1` copies it to `~/birdserver/scripts/`.
+
 ### `archive_pi_deployment.py`
 
 Builds SHA-256 inventories, verifies copied trees, seals archive directories,

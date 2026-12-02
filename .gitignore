@@ -67,3 +67,17 @@ runs/
 *.bak_before_*
 # scripts/bench_camera.py output
 bench_results/
+
+# Keep README media and enclosure files despite the image/CSV rules above
+!docs/media/**
+!hardware/**
+
+# Local build output and scratch files
+pio-final.*
+.backup_pre_burst/
+
+# Derived from xian's MakerWorld case: keep out of git until its licence is confirmed to allow sharing remixes
+hardware/stl/camera/camera_case_body.stl
+hardware/stl/camera/camera_case_lid.stl
+hardware/stl/legacy/camera_case_body_snapfit.stl
+hardware/stl/legacy/camera_case_lid_snapfit.stl

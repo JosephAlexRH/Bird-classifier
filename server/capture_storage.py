@@ -6,8 +6,10 @@ import base64
 import binascii
 import copy
 import hashlib
+import heapq
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -164,6 +166,67 @@ def _flatten_camera_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+# Captures are filed by UTC day: <root>/YYYY/MM/DD/capture_<YYYYMMDD>T..._<id>.jpg
+# (plus its .json / .inference.json / .motion.json / .review.json siblings). The day is
+# read from the capture ID itself, so any filename or ID locates its folder without an
+# index. Captures saved before date folders existed stay readable in the flat root.
+DATE_DIR_GLOB = "[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]"
+_CAPTURE_DATE = re.compile(r"capture_(\d{4})(\d{2})(\d{2})T")
+
+
+def capture_subdir(name: str) -> str | None:
+    """Return ``YYYY/MM/DD`` for a capture ID or any of its file names, else None."""
+    match = _CAPTURE_DATE.match(Path(name).name)
+    return f"{match[1]}/{match[2]}/{match[3]}" if match else None
+
+
+def capture_files(root: Path, pattern: str = "capture_*.jpg") -> list[Path]:
+    """Files matching *pattern* in the flat root (legacy) and in every date folder."""
+    root = Path(root)
+    return [*root.glob(pattern), *root.glob(f"{DATE_DIR_GLOB}/{pattern}")]
+
+
+def iter_capture_files_newest_first(root: Path, pattern: str = "capture_*.jpg"):
+    """Yield capture files newest first (by name, i.e. capture time) without listing
+    the whole store up front: date folders are walked newest day first and each day
+    is listed only when the caller reaches it, so a dashboard asking for the latest
+    30 frames touches one or two folders instead of every capture on the drive.
+    Legacy captures in the flat root are merged in by name."""
+    root = Path(root)
+
+    def subdirs(parent: Path, glob: str) -> list[Path]:
+        return sorted((p for p in parent.glob(glob) if p.is_dir()), key=lambda p: p.name, reverse=True)
+
+    def dated():
+        for year in subdirs(root, "[0-9][0-9][0-9][0-9]"):
+            for month in subdirs(year, "[0-9][0-9]"):
+                for day in subdirs(month, "[0-9][0-9]"):
+                    yield from sorted(day.glob(pattern), key=lambda p: p.name, reverse=True)
+
+    flat = sorted(root.glob(pattern), key=lambda p: p.name, reverse=True)
+    return heapq.merge(dated(), flat, key=lambda p: p.name, reverse=True)
+
+
+def locate_capture_file(root: Path, name: str) -> Path:
+    """Path of a capture file: its date folder, else the legacy flat root if the file
+    is there, else the date-folder path (where a new file of that name belongs)."""
+    root = Path(root)
+    name = Path(name).name
+    subdir = capture_subdir(name)
+    dated = root / subdir / name if subdir else root / name
+    if dated.exists():
+        return dated
+    flat = root / name
+    return flat if flat.exists() else dated
+
+
+def in_capture_folder(root: Path, path: Path) -> bool:
+    """True when *path* sits directly in *root* or in the date folder its name implies."""
+    root, path = Path(root).resolve(), Path(path).resolve()
+    subdir = capture_subdir(path.name)
+    return path.parent == root or (subdir is not None and path.parent == root / subdir)
+
+
 class CaptureStore:
     """Persist JPEGs, JSON sidecars, profiles, and a JSONL manifest."""
 
@@ -210,8 +273,10 @@ class CaptureStore:
         calibration = parse_calibration_type(calibration_type)
 
         capture_id, received_at = self._identifier("capture")
-        image_path = self.root / f"{capture_id}.jpg"
-        sidecar_path = self.root / f"{capture_id}.json"
+        directory = self.root / (capture_subdir(capture_id) or "")
+        directory.mkdir(parents=True, exist_ok=True)
+        image_path = directory / f"{capture_id}.jpg"
+        sidecar_path = directory / f"{capture_id}.json"
         record: dict[str, Any] = {
             "schema_version": CAPTURE_SCHEMA_VERSION,
             "capture_id": capture_id,
@@ -258,6 +323,10 @@ class CaptureStore:
                 raise
         return record
 
+    def path_for(self, name: str) -> Path:
+        """Locate a stored capture file (image, sidecar or derived record) by name."""
+        return locate_capture_file(self.root, name)
+
     def save_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
         profile_id, captured_at = self._identifier("camera_profile")
         path = self.profiles_dir / f"{profile_id}.json"
@@ -280,8 +349,8 @@ class CaptureStore:
     ) -> Path:
         """Atomically persist an immutable derived record beside a stored image."""
         image_path = Path(image_path).resolve()
-        if image_path.parent != self.root or not image_path.is_file():
-            raise ValueError("Derived records require an existing image directly inside the capture store.")
+        if not in_capture_folder(self.root, image_path) or not image_path.is_file():
+            raise ValueError("Derived records require an existing image inside the capture store.")
         if not suffix or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789_" for character in suffix):
             raise ValueError("Derived record suffix must contain lowercase letters, digits, or underscores.")
         if not isinstance(record, dict):

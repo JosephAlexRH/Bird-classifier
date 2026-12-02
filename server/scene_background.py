@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 from pathlib import Path
 import uuid
 import time
@@ -191,11 +192,22 @@ class SceneBackground(RunningMedianBackground):
                 if self.pixel_thresholds is not None:
                     arrays['pixel_thresholds'] = self.pixel_thresholds
                 np.savez_compressed(stream, **arrays)
+                stream.flush()
+                os.fsync(stream.fileno())
             temporary.replace(self.cache_path)
         finally:
             temporary.unlink(missing_ok=True)
         # Human-readable provenance is kept beside the exact reference samples.
-        self.cache_path.with_suffix('.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
+        provenance = self.cache_path.with_suffix('.json')
+        provenance_tmp = provenance.with_suffix('.json.tmp')
+        try:
+            with provenance_tmp.open('w', encoding='utf-8') as stream:
+                stream.write(json.dumps(info, indent=2) + '\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            provenance_tmp.replace(provenance)
+        finally:
+            provenance_tmp.unlink(missing_ok=True)
 
     def adapt(self, gray, motion, now):
         reason = motion['detection'].get('reason')
@@ -210,7 +222,9 @@ class SceneBackground(RunningMedianBackground):
                     self.record_transition('reference_frozen')
             return False
         self.broad_changes = 0
-        if reason != 'no_changed_blob' or not self.ready:
+        # Changes smaller than the minimum motion area are not motion; their pixels stay
+        # frozen below, so the rest of the scene can keep tracking slow light changes.
+        if reason not in ('no_changed_blob', 'below_minimum_area') or not self.ready:
             return False
         if self.phase == 'attention':
             self.phase, self.reason = 'ready', 'quiet_scene_recovered_reference_preserved'
