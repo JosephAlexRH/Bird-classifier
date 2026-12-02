@@ -93,6 +93,20 @@ def _static_roi(metadata: dict[str, Any]) -> Any:
     return motion.get("roi") if isinstance(motion, dict) else None
 
 
+# After a service starts, failed fetches are "waiting for the camera" rather than
+# capture errors until the camera answers once: at a field start the hub is often up
+# before the cameras have joined its hotspot. Past this grace, failures count as errors.
+STARTUP_GRACE_SECONDS = 600.0
+
+
+class CameraFetchError(RuntimeError):
+    """The camera could not be reached or did not return a frame."""
+
+
+class StorageLowError(OSError):
+    """Collection paused because the capture drive is nearly full."""
+
+
 class MotionService:
     """Single-camera Pi-owned motion service, structured around stable camera identity."""
 
@@ -126,6 +140,7 @@ class MotionService:
         static_box_filter: bool = True,
         empty_reference_seconds: float = DEFAULT_REFERENCE_INTERVAL_SECONDS,
         exclusions: list[dict[str, float]] | None = None,
+        journal: Callable[..., None] | None = None,
     ) -> None:
         if poll_seconds <= 0 or timeout_seconds <= 0:
             raise ValueError("Motion polling interval and timeout must be positive")
@@ -183,6 +198,14 @@ class MotionService:
         self.failures = 0
         self.last_error: str | None = None
         self.last_result: dict[str, Any] | None = None
+        # Optional permanent record (the hub's run log): journal(kind, **fields).
+        self.journal = journal
+        self.started_at: float | None = None
+        self.waiting_for_camera = False
+        self.waiting_failures = 0
+        self.last_wait_reason: str | None = None
+        self._failure_streak = 0
+        self._last_logged: tuple[str, str] | None = None
 
     @property
     def geometry(self) -> str:
@@ -526,10 +549,13 @@ class MotionService:
     def _collection_capture_once(self) -> None:
         """Persist acquisition before queueing analysis; one waiting job per camera."""
         if shutil.disk_usage(self.store.root).free < 256 * 1024 * 1024:
-            raise OSError("Collection paused: less than 256 MiB free storage; originals have been kept")
+            raise StorageLowError("Collection paused: less than 256 MiB free storage; originals have been kept")
         with self.camera_lock:
-            image, metadata_header = self.fetcher(self.camera_url, endpoint="monitor-frame",
-                                                   timeout_seconds=self.timeout_seconds)
+            try:
+                image, metadata_header = self.fetcher(self.camera_url, endpoint="monitor-frame",
+                                                       timeout_seconds=self.timeout_seconds)
+            except Exception as error:  # noqa: BLE001 - any fetch failure means no frame
+                raise CameraFetchError(str(error)) from error
         metadata, metadata_error = parse_camera_metadata(metadata_header)
         if metadata is None or metadata.get("source") != "pi_motion_poll":
             raise ValueError(metadata_error or "Monitor frame metadata is required")
@@ -581,13 +607,52 @@ class MotionService:
             try:
                 self._collection_capture_once()
                 backoff = self.poll_seconds
+                self._capture_succeeded()
             except Exception as error:
-                with self._state_lock:
-                    self.capture_failures += 1
-                    self.failures += 1
-                    self.last_capture_error = str(error)
+                self._capture_failed(error)
                 backoff = min(30, max(1, backoff * 2))
             self._stop.wait(max(0, backoff - (self.monotonic() - started)))
+
+    def _log(self, kind: str, **fields: Any) -> None:
+        if self.journal is None:
+            return
+        try:
+            self.journal(kind, camera_registry_id=self.camera_registry_id, camera_name=self.camera_name, **fields)
+        except Exception:  # noqa: BLE001 - logging must never stop capture
+            pass
+
+    def _capture_failed(self, error: Exception) -> None:
+        message = str(error)
+        now = self.monotonic()
+        with self._state_lock:
+            waiting = (isinstance(error, CameraFetchError) and self.frames_captured == 0
+                       and self.started_at is not None and now - self.started_at < STARTUP_GRACE_SECONDS)
+            if waiting:
+                self.waiting_for_camera = True
+                self.waiting_failures += 1
+                self.last_wait_reason = message
+            else:
+                self.waiting_for_camera = False
+                self.capture_failures += 1
+                self.failures += 1
+                self.last_capture_error = message
+            self._failure_streak += 1
+            streak = self._failure_streak
+            kind = "camera_waiting" if waiting else "capture_error"
+            # One line per change of state or message, not one per failed poll.
+            log = self._last_logged != (kind, message)
+            self._last_logged = (kind, message)
+        if log:
+            self._log(kind, error=message, failures_in_a_row=streak)
+
+    def _capture_succeeded(self) -> None:
+        with self._state_lock:
+            streak, was_waiting = self._failure_streak, self.waiting_for_camera
+            self._failure_streak = 0
+            self.waiting_for_camera = False
+            self._last_logged = None
+        if streak:
+            self._log("capture_recovered", failures_in_a_row=streak, after_waiting=was_waiting)
 
     def _collection_analysis_loop(self) -> None:
         while not self._stop.is_set():
@@ -613,6 +678,10 @@ class MotionService:
             return
         self.running = True
         self._stop.clear()
+        self.started_at = self.monotonic()
+        if self.collection_mode:
+            with self._state_lock:
+                self.waiting_for_camera = self.frames_captured == 0
         if self.collection_mode:
             self._analysis_thread = threading.Thread(target=self._collection_analysis_loop, name="pi-collection-analysis", daemon=True)
             self._analysis_thread.start()
@@ -665,6 +734,9 @@ class MotionService:
                 "inference_skipped": self.inference_skipped,
                 "inference_waiting": self._captured.qsize(),
                 "capture_failures": self.capture_failures,
+                "waiting_for_camera": self.waiting_for_camera,
+                "waiting_failures": self.waiting_failures,
+                "last_wait_reason": self.last_wait_reason,
                 "last_capture_at": self.last_capture_at,
                 "last_capture_error": self.last_capture_error,
                 "last_analysis_error": self.last_analysis_error,

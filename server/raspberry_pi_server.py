@@ -43,7 +43,7 @@ try:
     from .motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from .roi_control import ROI_CONTROL_JS
     from .fleet_monitor import FleetMonitor, register_fleet_routes
-    from .hub_clock import HubClock, step_system_clock
+    from .hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from .run_log import HubStatusLogger, RunLog
     from .fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
     from .hub_specs import camera_specs, hub_specs
@@ -70,7 +70,7 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
     from motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from roi_control import ROI_CONTROL_JS
     from fleet_monitor import FleetMonitor, register_fleet_routes
-    from hub_clock import HubClock, step_system_clock
+    from hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from run_log import HubStatusLogger, RunLog
     from fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
     from hub_specs import camera_specs, hub_specs
@@ -410,6 +410,7 @@ def create_app(
         store.root / "hub_clock.json",
         set_system_time=step_system_clock if manage_system_clock else None,
         journal=run_log.write,
+        **({"rtc_set_clock": system_rtc_set_clock} if manage_system_clock else {}),
     )
     run_log.context = lambda: {"hub_boot": hub_clock.boot_id, "clock": hub_clock.state()["source"]}
     hub_status_logger = HubStatusLogger(run_log, store.root, hub_clock)
@@ -696,6 +697,8 @@ def create_app(
             **({"visit_tracker": visit_tracker} if visit_tracker is not None else {}),
             **({"static_box_filter": False} if not static_box_filter else {}),
         )
+        if isinstance(service, MotionService):
+            service.journal = run_log.write  # capture errors survive a hub restart
         service.start()
         motion_services[camera["id"]] = service
         return service
@@ -1539,6 +1542,8 @@ def create_app(
         def capture_state(camera: dict[str, Any], service: dict[str, Any]) -> str:
             if camera.get("streaming"):
                 return "framing"
+            if service.get("waiting_for_camera"):
+                return "waiting"
             if service.get("last_capture_error") or service.get("last_analysis_error") or service.get("last_error"):
                 return "error"
             if service.get("running"):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Existing FAT USB only. Does not format storage or modify capture service.
+# Existing FAT32 or exFAT USB only. Does not format storage or modify capture service.
 set -euo pipefail
 [[ ${EUID} -eq 0 ]] || { echo 'Run this script with sudo.' >&2; exit 1; }
 RUN_USER="${SUDO_USER:-jrussell}"
@@ -13,14 +13,21 @@ SCRIPT="${RUN_HOME}/birdserver/scripts/backup_pi_usb.py"
 # Check current mount before changing fstab or installing anything.
 ACTUAL="$(findmnt --noheadings --raw --mountpoint "${MOUNT}" --output UUID)"
 [[ "${ACTUAL^^}" == "${UUID}" ]] || { echo 'Wrong USB volume; stopping.' >&2; exit 1; }
+FSTYPE="$(findmnt --noheadings --raw --mountpoint "${MOUNT}" --output FSTYPE)"
+# FAT32 (vfat) and exFAT both work. exFAT rejects vfat's "flush" option, so the mount
+# options follow the drive's actual filesystem.
+case "${FSTYPE}" in
+  vfat)  MOUNT_OPTS="uid=${RUN_UID},gid=${RUN_GID},umask=0077,flush,nofail,x-systemd.device-timeout=30s" ;;
+  exfat) MOUNT_OPTS="uid=${RUN_UID},gid=${RUN_GID},umask=0077,errors=remount-ro,nofail,x-systemd.device-timeout=30s" ;;
+  *) echo "USB drive ${UUID} is ${FSTYPE:-unformatted}; expected vfat (FAT32) or exfat." >&2; exit 1 ;;
+esac
 if awk '$1 !~ /^#/ && $2 == "/mnt/bird-backup" {found=1} END {exit !found}' /etc/fstab; then
-  awk '$1 == "UUID=FC1B-D5B3" && $2 == "/mnt/bird-backup" && $3 == "vfat" {found=1} END {exit !found}' /etc/fstab || {
+  awk -v t="${FSTYPE}" '$1 == "UUID=FC1B-D5B3" && $2 == "/mnt/bird-backup" && $3 == t {found=1} END {exit !found}' /etc/fstab || {
     echo 'Existing fstab entry conflicts; leave it unchanged and inspect it.' >&2; exit 1;
   }
 else
   cp /etc/fstab "/etc/fstab.before-bird-backup-$(date +%Y%m%dT%H%M%S)"
-  printf '\nUUID=%s %s vfat uid=%s,gid=%s,umask=0077,flush,nofail,x-systemd.device-timeout=30s 0 2\n' \
-    "${UUID}" "${MOUNT}" "${RUN_UID}" "${RUN_GID}" >> /etc/fstab
+  printf '\nUUID=%s %s %s %s 0 2\n' "${UUID}" "${MOUNT}" "${FSTYPE}" "${MOUNT_OPTS}" >> /etc/fstab
 fi
 cat >/etc/systemd/system/birdhub-usb-backup.service <<EOF
 [Unit]

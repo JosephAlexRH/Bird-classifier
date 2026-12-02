@@ -159,8 +159,8 @@ function keep(c,f){const a=analysis(c),r=a.visit?.result||a.visit;return f==='al
 const PALETTE=['#2f7fd8','#e0603c','#1f9d7a','#d9a12b','#8f55c8','#d6457f','#3aa0b5','#7f9a32'];
 const colorOf=c=>{if(c?.color)return c.color;let h=0;for(const ch of String(c?.id||''))h=(h*31+ch.charCodeAt(0))>>>0;return PALETTE[h%PALETTE.length]};
 const swatch=c=>`<i class="swatch" style="background:${esc(colorOf(c))}"></i>`;
-const STATE={capturing:['ok','Capturing'],framing:['warn','Streaming'],error:['bad','Error'],hub_paused:['warn','Paused (hub)'],paused:['warn','Paused'],removed:['','Not registered']};
-function captureState(c){const s=S.health?.motion_services?.[c.id]||{},p=S.health?.pipeline?.settings||{};if(c.streaming||(S.source==='stream'&&c.id===S.camera))return 'framing';if(s.last_capture_error||s.last_analysis_error||s.last_error)return 'error';if(s.running)return 'capturing';return p.capture_enabled===false?'hub_paused':'paused'}
+const STATE={capturing:['ok','Capturing'],framing:['warn','Streaming'],error:['bad','Error'],hub_paused:['warn','Paused (hub)'],paused:['warn','Paused'],waiting:['warn','Waiting for camera'],removed:['','Not registered']};
+function captureState(c){const s=S.health?.motion_services?.[c.id]||{},p=S.health?.pipeline?.settings||{};if(c.streaming||(S.source==='stream'&&c.id===S.camera))return 'framing';if(s.waiting_for_camera)return 'waiting';if(s.last_capture_error||s.last_analysis_error||s.last_error)return 'error';if(s.running)return 'capturing';return p.capture_enabled===false?'hub_paused':'paused'}
 const fleetRow=id=>S.fleet?.cameras?.find(r=>r.id===id)||null;
 function online(c){const hb=fleetRow(c.id)?.heartbeat;if(hb)return hb.status;return captureState(c)==='capturing'?'online':'unknown'}
 const dotFor=o=>o==='online'?'ok':o==='offline'?'bad':'warn';

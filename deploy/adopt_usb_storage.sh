@@ -25,6 +25,14 @@ OVERRIDE=/etc/systemd/system/birdhub.service.d/usb-storage.conf
 
 [[ -f "${SCRIPT}" ]] || { echo "Missing ${SCRIPT}; run this from the birdserver checkout." >&2; exit 1; }
 [[ -e "/dev/disk/by-uuid/${UUID}" ]] || { echo "USB drive ${UUID} is not plugged in (see: lsblk -f)." >&2; exit 1; }
+FSTYPE="$(blkid -s TYPE -o value "/dev/disk/by-uuid/${UUID}" || true)"
+# FAT32 (vfat) and exFAT both work. exFAT rejects vfat's "flush" option, so the mount
+# options follow the drive's actual filesystem.
+case "${FSTYPE}" in
+  vfat)  MOUNT_OPTS="uid=${RUN_UID},gid=${RUN_GID},umask=0077,flush,nofail,x-systemd.device-timeout=30s" ;;
+  exfat) MOUNT_OPTS="uid=${RUN_UID},gid=${RUN_GID},umask=0077,errors=remount-ro,nofail,x-systemd.device-timeout=30s" ;;
+  *) echo "USB drive ${UUID} is ${FSTYPE:-unformatted}; expected vfat (FAT32) or exfat." >&2; exit 1 ;;
+esac
 if [[ -L "${LINK}" ]]; then
   [[ "$(readlink -f "${LINK}")" == "${TARGET}" ]] || { echo "${LINK} already points somewhere else; stopping." >&2; exit 1; }
 elif [[ -e "${LINK}" ]]; then
@@ -34,13 +42,12 @@ fi
 
 # Persistent mount. Keep an existing matching line; refuse a conflicting one.
 if awk -v m="${MOUNT}" '$1 !~ /^#/ && $2 == m {found=1} END {exit !found}' /etc/fstab; then
-  awk -v u="UUID=${UUID}" -v m="${MOUNT}" '$1 == u && $2 == m && $3 == "vfat" {found=1} END {exit !found}' /etc/fstab || {
+  awk -v u="UUID=${UUID}" -v m="${MOUNT}" -v t="${FSTYPE}" '$1 == u && $2 == m && $3 == t {found=1} END {exit !found}' /etc/fstab || {
     echo "An fstab entry for ${MOUNT} exists but is for a different drive; leaving it alone." >&2; exit 1;
   }
 else
   cp /etc/fstab "/etc/fstab.before-bird-usb-$(date +%Y%m%dT%H%M%S)"
-  printf '\nUUID=%s %s vfat uid=%s,gid=%s,umask=0077,flush,nofail,x-systemd.device-timeout=30s 0 2\n' \
-    "${UUID}" "${MOUNT}" "${RUN_UID}" "${RUN_GID}" >> /etc/fstab
+  printf '\nUUID=%s %s %s %s 0 2\n' "${UUID}" "${MOUNT}" "${FSTYPE}" "${MOUNT_OPTS}" >> /etc/fstab
   echo "Added ${MOUNT} to /etc/fstab"
 fi
 mkdir -p "${MOUNT}"

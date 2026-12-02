@@ -15,7 +15,7 @@ OVERRIDE=/etc/systemd/system/birdhub.service.d/usb-storage.conf
   echo 'Already migrated, or paths conflict; nothing changed.' >&2; exit 1;
 }
 sudo -u "${RUN_USER}" /usr/bin/python3 "${SCRIPT}" --mount "${MOUNT}" --uuid "${UUID}" --check-only
-awk '$1 == "UUID=FC1B-D5B3" && $2 == "/mnt/bird-backup" && $3 == "vfat" {found=1} END {exit !found}' /etc/fstab || {
+awk '$1 == "UUID=FC1B-D5B3" && $2 == "/mnt/bird-backup" && ($3 == "vfat" || $3 == "exfat") {found=1} END {exit !found}' /etc/fstab || {
   echo 'Install the persistent USB mount first with enable_pi_usb_backup.sh.' >&2; exit 1;
 }
 # Do not proceed if a full additional copy cannot fit (conservative).

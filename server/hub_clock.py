@@ -16,6 +16,9 @@ module keeps the damage small and, above all, recorded:
 
 Once a clock module (RTC) is fitted none of this is needed, and it stays out
 of the way: a phone only ever steps the clock when it disagrees by seconds.
+When the kernel reports that the RTC set the system clock at boot (hctosys),
+the hub reports its time as "rtc" and trusts it without waiting for a phone,
+unless the clock started behind the last time saved (a flat or unset RTC).
 """
 
 from __future__ import annotations
@@ -60,6 +63,23 @@ def system_ntp_synced() -> bool | None:
     return True if value == "yes" else False if value == "no" else None
 
 
+def system_rtc_set_clock() -> bool:
+    """True when a battery-backed RTC set the system clock at this boot.
+
+    The kernel marks the RTC it read at boot with ``/sys/class/rtc/rtcN/hctosys``
+    = 1 (dmesg: "rtc-...: setting system clock to ...").
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    for path in Path("/sys/class/rtc").glob("rtc*/hctosys"):
+        try:
+            if path.read_text(encoding="ascii").strip() == "1":
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def step_system_clock(unix_seconds: float) -> bool:
     """Set the system clock. Needs the sudoers rule added by deploy/install_pi_hub.sh."""
     if not sys.platform.startswith("linux"):
@@ -84,6 +104,7 @@ class HubClock:
         set_system_time: Callable[[float], bool] | None = None,
         boot_id: Callable[[], str] = system_boot_id,
         journal: Callable[..., None] | None = None,
+        rtc_set_clock: Callable[[], bool] = lambda: False,
     ) -> None:
         self.state_file = Path(state_file)
         self._clock = clock
@@ -94,6 +115,12 @@ class HubClock:
         self._lock = threading.Lock()
         self._ntp_cache: tuple[float, bool | None] | None = None
         self._reference: dict[str, Any] | None = None
+        try:
+            self._rtc = bool(rtc_set_clock())
+        except Exception:  # noqa: BLE001 - time keeping must never break the server
+            self._rtc = False
+        if not EARLIEST_PLAUSIBLE_UNIX <= self._clock() <= LATEST_PLAUSIBLE_UNIX:
+            self._rtc = False  # an unset RTC reads 2000-01-01
         self._restore()
 
     # ------------------------------------------------------------- storage
@@ -131,6 +158,7 @@ class HubClock:
         last_seen = saved.get("last_seen_unix")
         now = self._clock()
         if isinstance(last_seen, (int, float)) and now < last_seen - BACKWARDS_TOLERANCE_SECONDS:
+            self._rtc = False  # the RTC lost time (flat battery or never set); don't vouch for it
             stepped = bool(self._set_system_time and self._set_system_time(last_seen))
             self._write(
                 "clock_restored", hub_unix_before=now, last_seen_unix=last_seen, stepped=stepped,
@@ -150,7 +178,8 @@ class HubClock:
         """Where the hub's time comes from and whether to believe it.
 
         source: "ntp" (network time), "system" (a machine with its own clock,
-        such as the laptop), "reference" (set from a phone/laptop this
+        such as the laptop), "rtc" (the clock module set the time at boot),
+        "reference" (set from a phone/laptop this
         power-up), "offset" (a reference was seen but the clock could not be
         set; the offset is in the run log) or "unverified".
         """
@@ -162,12 +191,12 @@ class HubClock:
         elif ntp is None:
             source = "system"
         elif reference is None:
-            source = "unverified"
+            source = "rtc" if self._rtc else "unverified"
         else:
             source = "reference" if reference.get("trusted") else "offset"
         return {
             "source": source,
-            "trusted": source in {"ntp", "system", "reference"},
+            "trusted": source in {"ntp", "system", "rtc", "reference"},
             "boot_id": self.boot_id,
             "reference": reference,
         }
