@@ -5,6 +5,7 @@
   "motion_sensitivity": 0.05,
   "motion_check_ms": 200,
   "motion_enabled": false,
+  "motion_upload": true,
   "onboard_motion_detection": false,
   "motion_owner": "pi",
   "sensors": {
@@ -50,5 +51,12 @@
   "motion_clip_high": 247,
   "motion_max_clipped_fraction": 0.25,
   "motion_min_valid_blocks": 12,
-  "motion_max_changed_fraction": 0.45
+  "motion_max_changed_fraction": 0.45,
+  "motion_max_global_shift": 0.15,
+  "motion_max_regions": 4,
+  "motion_region_min_pixels": 3,
+  "motion_region_merge_gap": 2,
+  "motion_exclusions": [],
+  "wifi_power_save": true,
+  "pause_camera_during_upload": true
 }

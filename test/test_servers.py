@@ -188,6 +188,25 @@ class CaptureStorageTests(unittest.TestCase):
             self.assertEqual(saved["firmware_metadata_schema_version"], 5)
             self.assertEqual(saved["camera"]["requested"]["motion"]["roi"], roi)
 
+    def test_camera_motion_regions_reach_the_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = CaptureStore(Path(temporary))
+            metadata = json.loads(json.dumps(CAMERA_METADATA))
+            motion = {
+                "schema_version": 1,
+                "producer": "esp32_pixel_diff_v1",
+                "trigger_id": "boot-7",
+                "burst_index": 1,
+                "regions": [{"x": 0.125, "y": 0.25, "width": 0.1, "height": 0.1}],
+                "exclusions": [],
+            }
+            metadata["motion"] = motion
+            record = store.save_capture(JPEG, source="motion", camera_metadata=metadata)
+            saved = json.loads((locate_capture_file(store.root, record["sidecar"])).read_text(encoding="utf-8"))
+            self.assertEqual(saved["camera_motion"], motion)
+            plain = store.save_capture(JPEG, source="motion", camera_metadata=json.loads(json.dumps(CAMERA_METADATA)))
+            self.assertNotIn("camera_motion", plain)
+
     def test_ov2640_identity_and_register_dump_provenance_are_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = CaptureStore(Path(temporary))

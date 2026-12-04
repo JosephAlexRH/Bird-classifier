@@ -30,9 +30,32 @@ constexpr char kStreamBoundary[] = "esp32cam-frame";
 struct HttpRequest {
   String method;
   String path;
+  String query;  // after '?', without it
   String body;
   int contentLength = 0;
 };
+
+// Unsigned integer query parameter, or fallback when absent or malformed.
+uint32_t queryUnsigned(const String &query, const char *name, uint32_t fallback) {
+  const String key = String(name) + "=";
+  int start = 0;
+  while (start <= static_cast<int>(query.length())) {
+    int end = query.indexOf('&', start);
+    if (end < 0) end = query.length();
+    if (query.substring(start, start + key.length()) == key) {
+      const String value = query.substring(start + key.length(), end);
+      if (value.length() == 0 || value.length() > 10) return fallback;
+      uint64_t parsed = 0;
+      for (size_t index = 0; index < value.length(); ++index) {
+        if (!isDigit(value[index])) return fallback;
+        parsed = parsed * 10 + static_cast<uint64_t>(value[index] - '0');
+      }
+      return parsed > 0xffffffffULL ? fallback : static_cast<uint32_t>(parsed);
+    }
+    start = end + 1;
+  }
+  return fallback;
+}
 
 void sendResponse(WiFiClient &client, int status, const char *reason, const char *contentType,
                   const String &body, const String &extraHeaders = "") {
@@ -179,7 +202,10 @@ bool readRequest(WiFiClient &client, HttpRequest &parsed, String &error) {
   parsed.method = headers.substring(0, firstSpace);
   parsed.path = headers.substring(firstSpace + 1, secondSpace);
   const int queryStart = parsed.path.indexOf('?');
-  if (queryStart >= 0) parsed.path = parsed.path.substring(0, queryStart);
+  if (queryStart >= 0) {
+    parsed.query = parsed.path.substring(queryStart + 1);
+    parsed.path = parsed.path.substring(0, queryStart);
+  }
 
   int lineStart = requestLineEnd + 2;
   while (lineStart < static_cast<int>(headers.length()) - 2) {
@@ -273,6 +299,21 @@ String configJson() {
   document["motion_max_clipped_fraction"] = cfg.motionMaxClippedFraction;
   document["motion_min_valid_blocks"] = cfg.motionMinValidBlocks;
   document["motion_max_changed_fraction"] = cfg.motionMaxChangedFraction;
+  document["motion_upload"] = cfg.motionUpload;
+  document["wifi_power_save"] = cfg.wifiPowerSave;
+  document["pause_camera_during_upload"] = cfg.pauseCameraDuringUpload;
+  document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
+  document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
+  document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
+  document["motion_max_regions"] = cfg.motionMaxRegions;
+  JsonArray exclusions = document["motion_exclusions"].to<JsonArray>();
+  for (int index = 0; index < cfg.motionExclusionCount; ++index) {
+    JsonObject zone = exclusions.add<JsonObject>();
+    zone["x"] = cfg.motionExclusions[index].x;
+    zone["y"] = cfg.motionExclusions[index].y;
+    zone["width"] = cfg.motionExclusions[index].width;
+    zone["height"] = cfg.motionExclusions[index].height;
+  }
   String json;
   serializeJson(document, json);
   return json;
@@ -611,6 +652,74 @@ bool validConfig(const JsonDocument &document, String &error) {
     error = "motion_max_changed_fraction must be greater than motion_sensitivity and at most 1";
     return false;
   }
+  if (document.containsKey("motion_upload") && !document["motion_upload"].is<bool>()) {
+    error = "motion_upload must be true or false";
+    return false;
+  }
+  if (document.containsKey("wifi_power_save") && !document["wifi_power_save"].is<bool>()) {
+    error = "wifi_power_save must be true or false";
+    return false;
+  }
+  if (document.containsKey("pause_camera_during_upload") &&
+      !document["pause_camera_during_upload"].is<bool>()) {
+    error = "pause_camera_during_upload must be true or false";
+    return false;
+  }
+  if (document.containsKey("motion_max_global_shift")) {
+    const float value = document["motion_max_global_shift"] | -1.0f;
+    if (!document["motion_max_global_shift"].is<float>() || !isfinite(value) || value < 0.0f ||
+        value > 4.0f) {
+      error = "motion_max_global_shift must be between 0 (off) and 4";
+      return false;
+    }
+  }
+  if (document.containsKey("motion_region_min_pixels")) {
+    const int value = document["motion_region_min_pixels"] | -1;
+    if (!document["motion_region_min_pixels"].is<int>() || value < 1 ||
+        value > kMaxMotionRegionMinPixels) {
+      error = "motion_region_min_pixels must be between 1 and 100";
+      return false;
+    }
+  }
+  if (document.containsKey("motion_region_merge_gap")) {
+    const int value = document["motion_region_merge_gap"] | -1;
+    if (!document["motion_region_merge_gap"].is<int>() || value < 0 ||
+        value > kMaxMotionRegionMergeGap) {
+      error = "motion_region_merge_gap must be between 0 and 10";
+      return false;
+    }
+  }
+  if (document.containsKey("motion_max_regions")) {
+    const int value = document["motion_max_regions"] | -1;
+    if (!document["motion_max_regions"].is<int>() || value < 1 || value > kMaxMotionRegions) {
+      error = "motion_max_regions must be between 1 and 4";
+      return false;
+    }
+  }
+  if (document.containsKey("motion_exclusions")) {
+    if (!document["motion_exclusions"].is<JsonArrayConst>()) {
+      error = "motion_exclusions must be a list of {x, y, width, height} rectangles";
+      return false;
+    }
+    const JsonArrayConst zones = document["motion_exclusions"].as<JsonArrayConst>();
+    if (zones.size() > static_cast<size_t>(kMaxMotionExclusions)) {
+      error = "motion_exclusions allows at most 8 rectangles";
+      return false;
+    }
+    for (JsonVariantConst zone : zones) {
+      if (!zone.is<JsonObjectConst>() || !zone["x"].is<float>() || !zone["y"].is<float>() ||
+          !zone["width"].is<float>() || !zone["height"].is<float>()) {
+        error = "each motion_exclusions entry needs numeric x, y, width and height";
+        return false;
+      }
+      const motion_regions::NormalizedRect rect = {zone["x"], zone["y"], zone["width"],
+                                                   zone["height"]};
+      if (!motion_regions::isValidNormalizedRect(rect)) {
+        error = "motion_exclusions rectangles must lie inside the normalized frame";
+        return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -732,6 +841,35 @@ void applyConfig(const JsonDocument &document) {
   if (document.containsKey("motion_max_changed_fraction")) {
     cfg.motionMaxChangedFraction = document["motion_max_changed_fraction"];
   }
+  if (document.containsKey("motion_upload")) cfg.motionUpload = document["motion_upload"];
+  if (document.containsKey("wifi_power_save")) {
+    cfg.wifiPowerSave = document["wifi_power_save"];
+    WiFi.setSleep(cfg.wifiPowerSave);  // takes effect at once, no restart
+  }
+  if (document.containsKey("pause_camera_during_upload")) {
+    cfg.pauseCameraDuringUpload = document["pause_camera_during_upload"];
+  }
+  if (document.containsKey("motion_max_global_shift")) {
+    cfg.motionMaxGlobalShift = document["motion_max_global_shift"];
+  }
+  if (document.containsKey("motion_region_min_pixels")) {
+    cfg.motionRegionMinPixels = document["motion_region_min_pixels"];
+  }
+  if (document.containsKey("motion_region_merge_gap")) {
+    cfg.motionRegionMergeGap = document["motion_region_merge_gap"];
+  }
+  if (document.containsKey("motion_max_regions")) {
+    cfg.motionMaxRegions = document["motion_max_regions"];
+  }
+  if (document.containsKey("motion_exclusions")) {
+    // The list replaces the previous one; [] clears every zone.
+    cfg.motionExclusionCount = 0;
+    for (JsonVariantConst zone : document["motion_exclusions"].as<JsonArrayConst>()) {
+      if (cfg.motionExclusionCount >= kMaxMotionExclusions) break;
+      cfg.motionExclusions[cfg.motionExclusionCount++] = {zone["x"], zone["y"], zone["width"],
+                                                          zone["height"]};
+    }
+  }
 }
 
 void handleClient(WiFiClient client) {
@@ -757,6 +895,18 @@ void handleClient(WiFiClient client) {
     const CameraMetadataSnapshot snapshot = sampleCameraMetadata();
     sendJson(client, 200, "OK", buildCameraMetadata(snapshot, "profile"));
     acknowledgeRegisterDumpDelivery(snapshot);
+  } else if (request.method == "GET" && request.path == "/motion-triggers") {
+    // Recent trigger events, for shadow runs (motion_upload off) and diagnostics.
+    // ?since=<seq> returns events whose last trigger is newer than seq; an event
+    // that is still growing is returned again, so dedupe by first_seq.
+    ConfigMutexGuard configLock;
+    if (!configLock.locked()) {
+      sendJson(client, 503, "Service Unavailable",
+               "{\"error\":\"Configuration lock unavailable\"}");
+    } else {
+      sendJson(client, 200, "OK",
+               buildMotionTriggerLogJson(queryUnsigned(request.query, "since", 0)));
+    }
   } else if (request.method == "GET" && request.path == "/motion") {
     sendJson(client, 200, "OK",
              consumeMotionFlag() ? "{\"motion\":true}" : "{\"motion\":false}");
@@ -938,6 +1088,14 @@ void handleClient(WiFiClient client) {
     document["motion_last_clipped_blocks"] = getMotionLastClippedBlocks();
     document["motion_last_changed_blocks"] = getMotionLastChangedBlocks();
     document["motion_last_decision"] = getMotionLastDecision();
+    document["motion_last_excluded_blocks"] = getMotionLastExcludedBlocks();
+    document["motion_last_trigger_seq"] = getMotionLastTriggerSeq();
+    document["motion_last_region_count"] = getMotionLastRegionCount();
+    document["motion_upload"] = cfg.motionUpload;
+    document["wifi_power_save"] = cfg.wifiPowerSave;
+    document["wifi_rssi_dbm"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+    document["motion_exclusion_count"] = cfg.motionExclusionCount;
+    document["motion_region_buffers_ready"] = areMotionWorkBuffersReady();
     int roiX = 0;
     int roiY = 0;
     int roiWidth = 0;

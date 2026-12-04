@@ -135,6 +135,8 @@ struct CameraMetadataSnapshot {
   uint32_t persistentSettingsRevision;
 };
 
+struct MotionTriggerInfo;  // motion_detector.h
+
 struct CapturedJpeg {
   camera_fb_t *frameBuffer;
   CameraMetadataSnapshot metadata;
@@ -162,12 +164,21 @@ bool getCameraSensorIdentity(uint16_t &pid, uint8_t &version);
 // which takes ~1.5 s including auto-exposure settling.
 bool isCameraPowered();
 bool wakeCamera();
-bool suspendCamera();
+// reason goes into the event log.
+bool suspendCamera(const char *reason = "idle");
+// Stops XCLK without deinitializing the camera, so the sensor freezes with its
+// registers, exposure and white balance intact. Holds the camera lock until
+// resumeCameraClock(): other camera users wait. ESP32-S3 only; returns false
+// (and does nothing) elsewhere or if the camera is off.
+bool pauseCameraClock();
+void resumeCameraClock();
 void maintainCameraPower(bool idleAllowed);
 bool captureJpeg(CapturedJpeg &capture, bool drainQueuedFrame = false);
 bool isCompleteJpeg(const camera_fb_t *frameBuffer);
 CameraMetadataSnapshot sampleCameraMetadata(const camera_fb_t *frameBuffer = nullptr);
 ExposureGainSample sampleExposureGain();
-String buildCameraMetadata(const CameraMetadataSnapshot &snapshot, const char *source);
+// motion: the trigger this frame belongs to, written as the top-level "motion" object.
+String buildCameraMetadata(const CameraMetadataSnapshot &snapshot, const char *source,
+                           const MotionTriggerInfo *motion = nullptr);
 void markRegisterDumpPending();
 void acknowledgeRegisterDumpDelivery(const CameraMetadataSnapshot &snapshot);

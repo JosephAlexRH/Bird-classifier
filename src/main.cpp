@@ -82,6 +82,9 @@ namespace {
       return;
     }
     WiFi.mode(WIFI_STA);
+    // Modem sleep is the Arduino default; wifi_power_save=false trades current
+    // for much faster uploads. The driver keeps the setting across reconnects.
+    WiFi.setSleep(cfg.wifiPowerSave);
     // Brackets and length expose invisible characters in the configured name.
     Serial.printf("Connecting to [%s] (%u chars)\n", cfg.wifiSsid,
                   static_cast<unsigned>(strlen(cfg.wifiSsid)));

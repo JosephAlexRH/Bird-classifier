@@ -3,6 +3,11 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
+#include <driver/gpio.h>
+#if CONFIG_IDF_TARGET_ESP32S3
+#include <esp_rom_gpio.h>
+#include <soc/gpio_sig_map.h>
+#endif
 #include <esp_arduino_version.h>
 #include <esp_camera.h>
 #include <esp_timer.h>
@@ -17,6 +22,7 @@
 #include "board_pins.h"
 #include "device_health.h"
 #include "device_telemetry.h"
+#include "motion_detector.h"
 #include "status_led.h"
 
 static_assert(ESP_ARDUINO_VERSION == ESP_ARDUINO_VERSION_VAL(2, 0, 17),
@@ -911,10 +917,13 @@ void acknowledgeRegisterDumpDelivery(const CameraMetadataSnapshot &snapshot) {
   }
 }
 
-String buildCameraMetadata(const CameraMetadataSnapshot &snapshot, const char *source) {
+String buildCameraMetadata(const CameraMetadataSnapshot &snapshot, const char *source,
+                           const MotionTriggerInfo *motion) {
   JsonDocument document;
   document["schema_version"] = 5;
   document["source"] = source;
+  // Additive: older hubs ignore it, so the schema version stays at 5.
+  if (motion != nullptr) writeMotionTriggerJson(document["motion"].to<JsonObject>(), *motion);
 
   JsonObject device = document["device"].to<JsonObject>();
   device["camera_id"] = snapshot.device.cameraId;
@@ -1226,20 +1235,61 @@ bool wakeCamera() {
   return true;
 }
 
-bool suspendCamera() {
+bool suspendCamera(const char *reason) {
   if (!cameraPowered) return true;
   if (cameraMutex == nullptr || xSemaphoreTakeRecursive(cameraMutex, 0) != pdTRUE) {
     return false;  // a capture or settings change is in progress; try again later
   }
-  esp_camera_deinit();  // stops the camera DMA and the XCLK, frees the frame buffers
+  esp_camera_deinit();  // stops the camera DMA and frees the frame buffers
+#if CONFIG_IDF_TARGET_ESP32S3
+  // On the S3 the LCD_CAM peripheral generates XCLK and esp_camera_deinit()
+  // leaves it running (esp32-camera f0bb429 defines the clock-disable step as
+  // empty for this target). The 20 MHz clock on the camera ribbon then keeps
+  // jamming Wi-Fi: bench tests on 3 Dec went from 200-3000 ms pings with lost
+  // packets to 4-17 ms once the pin was released. esp_camera_init() reconnects it.
+  gpio_reset_pin(static_cast<gpio_num_t>(kXclkPin));
+#endif
 #if BIRDCAM_CAM_HAS_PWDN
   pinMode(kPowerDownPin, OUTPUT);
   digitalWrite(kPowerDownPin, HIGH);  // sensor power-down
-#endif  // Freenove S3: no PWDN line; without XCLK the sensor sits in standby
+#endif  // Freenove S3: no PWDN line; without XCLK the sensor stops
   cameraPowered = false;
   unlockCamera();
-  logEvent("camera: powered down (idle)");
+  logEvent("camera: powered down (%s)", reason);
   return true;
+}
+
+bool cameraClockPaused = false;
+
+bool pauseCameraClock() {
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (!cameraPowered || cameraClockPaused || !lockCamera()) return false;
+  if (!cameraPowered) {  // powered down while we waited for the lock
+    unlockCamera();
+    return false;
+  }
+  // Route the pin from the LCD_CAM clock to a plain GPIO held low. The sensor
+  // stops mid-frame and resumes when the clock returns.
+  esp_rom_gpio_connect_out_signal(kXclkPin, SIG_GPIO_OUT_IDX, false, false);
+  gpio_set_level(static_cast<gpio_num_t>(kXclkPin), 0);
+  cameraClockPaused = true;
+  return true;  // the camera lock stays held until resumeCameraClock()
+#else
+  return false;
+#endif
+}
+
+void resumeCameraClock() {
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (!cameraClockPaused) return;
+  esp_rom_gpio_connect_out_signal(kXclkPin, CAM_CLK_IDX, false, false);
+  cameraClockPaused = false;
+  // The frame interrupted by the pause is incomplete: let one through and drop it.
+  camera_fb_t *frameBuffer = esp_camera_fb_get();
+  if (frameBuffer != nullptr) esp_camera_fb_return(frameBuffer);
+  lastCameraUseMs = millis();
+  unlockCamera();
+#endif
 }
 
 void maintainCameraPower(bool idleAllowed) {

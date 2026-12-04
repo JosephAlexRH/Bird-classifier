@@ -261,6 +261,15 @@ Config cfg = {
     0.45f, // broad-change upper bound (lighting/scene change rather than motion)
     30,    // idle seconds before the sensor powers down; 0 keeps it awake
     static_cast<int>(StatusLedMode::Boot),  // status light for 5 min after power-up
+    true,  // motion triggers capture and upload a burst (false: log triggers only)
+    3,     // smallest motion box, analysis pixels (8x8 px each at 640x480)
+    2,     // blobs within 2 analysis pixels (16 px) share one box
+    4,     // motion boxes reported per trigger
+    0,     // no ignore zones until the hub pushes some
+    {},
+    true,  // Wi-Fi modem sleep on (the Arduino default)
+    true,  // camera clock off while a burst uploads
+    0.15f, // whole-scene brightness shift treated as lighting, not motion
     "birdhub.local",  // hub name found by mDNS; server_ip above is the fallback
 };
 
@@ -607,6 +616,42 @@ void loadConfig() {
     cfg.motionMaxChangedFraction =
         constrain(document["motion_max_changed_fraction"].as<float>(), 0.0f, 1.0f);
   }
+  if (document.containsKey("motion_upload")) cfg.motionUpload = document["motion_upload"];
+  if (document.containsKey("wifi_power_save")) cfg.wifiPowerSave = document["wifi_power_save"];
+  if (document.containsKey("pause_camera_during_upload")) {
+    cfg.pauseCameraDuringUpload = document["pause_camera_during_upload"];
+  }
+  if (document.containsKey("motion_max_global_shift")) {
+    cfg.motionMaxGlobalShift =
+        constrain(document["motion_max_global_shift"].as<float>(), 0.0f, 4.0f);
+  }
+  if (document.containsKey("motion_region_min_pixels")) {
+    cfg.motionRegionMinPixels = constrain(document["motion_region_min_pixels"].as<int>(), 1,
+                                          kMaxMotionRegionMinPixels);
+  }
+  if (document.containsKey("motion_region_merge_gap")) {
+    cfg.motionRegionMergeGap =
+        constrain(document["motion_region_merge_gap"].as<int>(), 0, kMaxMotionRegionMergeGap);
+  }
+  if (document.containsKey("motion_max_regions")) {
+    cfg.motionMaxRegions = constrain(document["motion_max_regions"].as<int>(), 1, kMaxMotionRegions);
+  }
+  if (document["motion_exclusions"].is<JsonArray>()) {
+    cfg.motionExclusionCount = 0;
+    for (JsonVariant zone : document["motion_exclusions"].as<JsonArray>()) {
+      if (cfg.motionExclusionCount >= kMaxMotionExclusions) {
+        Serial.printf("Ignoring motion_exclusions beyond the first %d\n", kMaxMotionExclusions);
+        break;
+      }
+      const motion_regions::NormalizedRect rect = {zone["x"] | -1.0f, zone["y"] | -1.0f,
+                                                   zone["width"] | -1.0f, zone["height"] | -1.0f};
+      if (!motion_regions::isValidNormalizedRect(rect)) {
+        Serial.println("Ignoring an invalid motion_exclusions rectangle");
+        continue;
+      }
+      cfg.motionExclusions[cfg.motionExclusionCount++] = rect;
+    }
+  }
   sanitizeMotionConfig();
   if (activeCameraSensorKey != 0) selectCameraSensorProfile(activeCameraSensorKey);
 
@@ -649,6 +694,13 @@ void loadConfig() {
   Serial.printf("  ratio_threshold:     %.3f\n", cfg.motionRatioThreshold);
   Serial.printf("  changed_bounds:      %.3f..%.3f\n", cfg.motionSensitivity,
                 cfg.motionMaxChangedFraction);
+  Serial.printf("  motion_upload:       %s\n", cfg.motionUpload ? "true" : "false (log only)");
+  Serial.printf("  motion_regions:      up to %d, min %d px, merge gap %d px\n",
+                cfg.motionMaxRegions, cfg.motionRegionMinPixels, cfg.motionRegionMergeGap);
+  Serial.printf("  motion_exclusions:   %d\n", cfg.motionExclusionCount);
+  Serial.printf("  wifi_power_save:     %s\n", cfg.wifiPowerSave ? "true" : "false");
+  Serial.printf("  pause_cam_upload:    %s\n", cfg.pauseCameraDuringUpload ? "true" : "false");
+  Serial.printf("  max_global_shift:    %.2f\n", cfg.motionMaxGlobalShift);
 }
 
 void saveConfig() {
@@ -700,6 +752,21 @@ void saveConfig() {
   document["motion_max_clipped_fraction"] = cfg.motionMaxClippedFraction;
   document["motion_min_valid_blocks"] = cfg.motionMinValidBlocks;
   document["motion_max_changed_fraction"] = cfg.motionMaxChangedFraction;
+  document["motion_upload"] = cfg.motionUpload;
+  document["wifi_power_save"] = cfg.wifiPowerSave;
+  document["pause_camera_during_upload"] = cfg.pauseCameraDuringUpload;
+  document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
+  document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
+  document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
+  document["motion_max_regions"] = cfg.motionMaxRegions;
+  JsonArray exclusions = document["motion_exclusions"].to<JsonArray>();
+  for (int index = 0; index < cfg.motionExclusionCount; ++index) {
+    JsonObject zone = exclusions.add<JsonObject>();
+    zone["x"] = cfg.motionExclusions[index].x;
+    zone["y"] = cfg.motionExclusions[index].y;
+    zone["width"] = cfg.motionExclusions[index].width;
+    zone["height"] = cfg.motionExclusions[index].height;
+  }
 
   File file = configStorage->open(kConfigPath, FILE_WRITE);
   if (!file) {

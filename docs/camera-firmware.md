@@ -121,6 +121,12 @@ running clock.
 | `motion_max_clipped_fraction` | float | Maximum clipped fraction allowed in both versions of a usable block |
 | `motion_min_valid_blocks` | int | Minimum non-clipped blocks required to make a motion decision |
 | `motion_max_changed_fraction` | float | Upper changed-block fraction; broader changes are treated as lighting/scene changes and refresh the reference without triggering |
+| `motion_max_global_shift` | float | Largest whole-scene brightness change (median block ratio, either way) still compared for motion; beyond it the frame becomes the background with decision `global_light_shift` (default 0.15, 0 = off). Large changes aren't uniform after the sensor's tone curve, so normalising them leaves false motion |
+| `motion_upload` | bool | `true` (default): a trigger captures and uploads a burst. `false`: trigger-only mode for shadow runs; triggers are logged (`GET /motion-triggers`, event log) and nothing is captured. The detector then pauses for as long as the burst would have taken, so trigger counts match upload mode |
+| `motion_exclusions` | array | Up to 8 normalized `{x,y,width,height}` ignore zones, the same shape as the hub's per-camera exclusions. Pixels inside them are left out of both the block decision (a block more than half covered is skipped) and the region finder. `motion_min_valid_blocks` is scaled down to the blocks left outside the zones. Posting a list replaces the previous one; `[]` clears them |
+| `motion_max_regions` | int | Motion boxes reported per trigger (1-4, default 4), largest first |
+| `motion_region_min_pixels` | int | Smallest reported box, in changed 80x60 analysis pixels (1-100, default 3) |
+| `motion_region_merge_gap` | int | Blobs within this many analysis pixels share one box, while the box stays within 24 analysis pixels (192 px at 640x480) a side (0-10, default 2) |
 | `sensors` | object | Required camera profiles keyed by sensor identity. Keep both `0x2642` (OV2640) and `0x5640` (OV5640) entries |
 | `sensors.<key>.frame_size` | string or int | Capture size from `QQVGA` through the sensor maximum, such as `VGA`; numeric `framesize_t` values remain accepted for migration |
 | `sensors.<key>.jpeg_quality` | int | Sensor-specific JPEG quality (0 = best, 63 = worst) |
@@ -131,8 +137,10 @@ running clock.
 | `save_birds_to_sd` | bool | Save classifier-confirmed bird JPEGs under `/birds` on the physical SD card |
 | `pipeline.bird_confidence_threshold` | float | Minimum classifier confidence (0-1) required for an SD save |
 | `wait_for_classification` | bool | `true`: wait for the receiver's classification after each upload (needed for SD bird saves). `false`: send `X-ESP32-Classification: deferred`, let the receiver queue inference, and re-arm motion immediately; nothing is saved to SD |
-| `burst_count` | int | JPEGs captured and uploaded per motion trigger (1-10) |
+| `burst_count` | int | JPEGs captured per motion trigger (1-10). The whole burst is captured into PSRAM first and uploaded afterwards, so network speed does not stretch it |
 | `burst_interval_ms` | int | Pause between burst JPEGs in milliseconds (0-5000) |
+| `pause_camera_during_upload` | bool | Stop the camera clock while a captured burst uploads (default `true`, ESP32-S3 only). The running clock interferes with Wi-Fi on the Freenove S3 (see below). Only the clock stops, so the sensor keeps its registers and the background reference stays valid; powering the camera down instead made every restart re-trigger on an empty scene. The sensor still comes back ~30% darker for a few seconds, so after the uploads frames are neither compared nor used to update the background (decision `post_pause_settling`) until the median brightness is back within 5% of the background, or 10 s pass and the background is relearned |
+| `wifi_power_save` | bool | Wi-Fi modem sleep (default `true`, the Arduino default). `false` keeps the radio awake: uploads are much faster, current draw is higher. Applies immediately |
 | `status_led` | string | When the board's status light is lit: `boot` (default, first 5 minutes after power-up), `on` (always, including a flicker per capture) or `off`. Freenove ESP32-S3 only; see [Status light](#status-light) |
 | `idle_power_down_s` | int | Seconds with no frame requests before the sensor is powered down (default 30; 0 = never, 0-86400). The first frame after a power-down takes about 2-3 s while the sensor restarts and exposure settles. On the Freenove ESP32-S3 the sensor has no power-down line, so this only stops its clock and DMA |
 | `keep_reference_after_trigger` | bool | `true`: keep the pre-trigger background after a burst, so a subject that stays in view keeps triggering. `false`: relearn the background after every trigger |
@@ -158,6 +166,7 @@ The device runs a small unauthenticated HTTP server on port 80. All endpoints as
 | `GET` | `/stream` | Runs an exclusive multipart MJPEG stream until the client disconnects |
 | `GET` | `/metadata` | Returns sensor identity, current processing state, capture settings, and motion settings as JSON |
 | `GET` | `/motion` | Returns `{"motion": true/false}` and clears the flag on read |
+| `GET` | `/motion-triggers` | Recent trigger events (last 32), optionally `?since=<trigger_seq>`; see [Motion regions](#motion-regions) |
 | `GET` | `/status` | Returns current motion flag, config summary, and SD/reference-frame readiness |
 | `GET` | `/config` | Returns the current configuration as JSON |
 | `POST` | `/config` | Accepts a partial JSON body to update and persist any of the fields above |
@@ -193,14 +202,92 @@ median estimates global illumination change; only blocks that deviate from this
 median by `motion_ratio_threshold` and exceed `motion_threshold` count as local
 motion. Blocks with too many black/white clipped pixels are ignored. A fraction
 above `motion_max_changed_fraction` is treated as a broad lighting/scene change,
-not a bird, and refreshes the reference. The legacy
+not a bird, and refreshes the reference. For 3 s after a new reference is taken
+(boot, config change, relearn) the reference follows the scene instead of being
+compared with it (decision `reference_warmup`), because the OV5640 keeps adjusting
+white balance and tone after its exposure registers settle. The legacy
 `GET /motion` endpoint only consumes the last detected-event flag; use
 `POST /mode` to arm or disarm detection.
+
+### Camera clock and Wi-Fi (Freenove ESP32-S3)
+
+On the Freenove ESP32-S3 board the running camera clock (XCLK, 20 MHz on
+GPIO 15) interferes with the board's own Wi-Fi. Bench tests on 3 Dec 2026 with a
+bare Wi-Fi sketch (`tools/wifi_test`): pings were 4-9 ms with no losses until the
+camera was started, then 50-3000 ms with frequent losses at -45 dBm. Moving the
+frame buffer to internal RAM did not help; a 10 MHz clock helped a little.
+
+`esp_camera_deinit()` does not stop XCLK on the S3: the LCD_CAM peripheral
+generates it and esp32-camera's clock-disable step is empty for that target.
+The firmware therefore releases the XCLK pin itself when it powers the camera
+down in idle mode, and `pause_camera_during_upload` stops the clock (without
+powering the camera down) while a burst uploads. Releasing the pin brought pings
+back to 4-17 ms and burst uploads from 2-58 s to 130-420 ms per frame. While the camera runs the interference
+remains; keeping the camera ribbon away from the antenna end of the module, or
+an external antenna, is the physical fix.
+
+### Motion regions
+
+On each trigger the camera also works out where the change is. It compares the
+80x60 analysis image with the reference pixel by pixel, using the same global
+light normalisation and the same `motion_threshold` / `motion_ratio_threshold`
+test as the blocks, skips pixels in `motion_exclusions` and outside the ROI,
+drops isolated pixels, and groups the rest into 8-connected blobs. Nearby blobs
+are merged (`motion_region_merge_gap`), small ones dropped
+(`motion_region_min_pixels`), and the largest `motion_max_regions` are kept. One
+analysis pixel is 8x8 pixels of a 640x480 frame, so boxes have 8 px precision.
+The code is `src/motion_regions.cpp`, which has no Arduino dependencies and is
+unit-tested on the host by `test/test_firmware_motion_regions.py`.
+
+Boxes cover the pixels that changed, which on a bird is often only part of it
+(the head and tail moved, the brown back matched the bark). Hubs should expand
+them as they do Pi motion boxes (20% margin, 160 px minimum).
+
+Every JPEG of a motion burst carries the trigger as a top-level `motion` object
+in its metadata (schema version stays 5; older hubs ignore it, newer ones copy it
+into the sidecar as `camera_motion`):
+
+```json
+"motion": {
+  "schema_version": 1, "producer": "esp32_pixel_diff_v1",
+  "trigger_seq": 7, "trigger_id": "<boot_id>-7",
+  "trigger_boot_ms": 812345, "trigger_time_unix_ms": 1764688800123,
+  "upload_enabled": true, "burst_index": 1, "burst_count": 3, "frame_offset_ms": 655,
+  "decision": {"changed_fraction": 0.12, "changed_blocks": 5, "valid_blocks": 42,
+               "clipped_blocks": 2, "excluded_blocks": 4, "global_ratio": 1.01},
+  "exposure": {"valid": true, "gain_product": 1840.0, "reference_gain_product": 1822.5, "shift": 0.009},
+  "analysis": {"width": 80, "height": 60, "roi_px": {"left": 0, "top": 0, "right": 80, "bottom": 60},
+               "regions_available": true, "regions_frame": "trigger_analysis_frame",
+               "raw_changed_pixels": 61, "changed_pixels": 52, "blobs": 3,
+               "blobs_truncated": false, "regions_dropped": 0},
+  "regions": [{"x": 0.4375, "y": 0.5, "width": 0.075, "height": 0.0833,
+               "analysis_px": {"left": 35, "top": 30, "right": 41, "bottom": 35},
+               "changed_pixels": 24, "fill": 0.8, "blobs": 1}],
+  "exclusions": [{"x": 0.0, "y": 0.0, "width": 0.25, "height": 0.2}]
+}
+```
+
+`regions` describe the analysis frame that fired the trigger, not the uploaded
+JPEG; `frame_offset_ms` says how much later that JPEG was taken, so a moving bird
+may have shifted. Burst frames from one trigger share `trigger_id`, and
+`burst_count` is the number of frames actually captured.
+
+`GET /motion-triggers` returns the last 32 trigger events with `camera_id`,
+`boot_id`, `now_boot_ms` and `now_unix_ms` (null until the clock is set). In
+trigger-only mode, triggers less than 2 s apart are one event (`first_seq`..
+`last_seq`, `triggers`, `peak_changed_fraction`, and the first trigger's
+`regions`); in upload mode each trigger is logged and the event also counts
+`frames_uploaded`, `frames_buffered` and `upload_ms_max` (the slowest upload). `?since=<seq>` returns events whose
+`last_seq` is greater than `seq`; an event that is still growing comes back
+again, so key events by `first_seq`. `events_dropped` counts events that fell
+out of the log before being read.
 
 `GET /status` includes detected camera identity, `camera_restart_required`,
 `selected_mode`, `runtime_state`, `stream_active`, motion
 event count and changed fraction, exposure-settle/product state, global ratio,
-valid/clipped/changed block counts, effective ROI pixels, a decision reason,
+valid/clipped/changed/excluded block counts, effective ROI pixels, a decision reason
+(`motion_logged` for a trigger in trigger-only mode), the last trigger's sequence
+number and box count, `motion_upload`, the number of ignore zones,
 last capture/upload results, upload cooldown, and the last camera error. The runtime state can be `idle`, `motion_arming`,
 `motion_armed`, `motion_triggered`, `capturing`, `uploading`, `upload_cooldown`,
 `streaming`, or `error`.

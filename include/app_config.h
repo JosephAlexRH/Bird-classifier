@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "motion_regions.h"
+
 enum class MotionOwner {
   Pi,
   Firmware,
@@ -60,6 +62,23 @@ struct Config {
   int idlePowerDownS;
   // StatusLedMode (status_led.h): 0 off, 1 boot (first 5 min), 2 on.
   int statusLedMode;
+  // Camera-owned motion (plan A1/A2). motionUpload=false logs triggers without
+  // capturing or uploading, for shadow runs beside Pi polling.
+  bool motionUpload;
+  int motionRegionMinPixels;  // smallest reported blob, in 80x60 analysis pixels
+  int motionRegionMergeGap;   // blobs this close (analysis px) share one box
+  int motionMaxRegions;       // boxes reported per trigger, 1..kMaxMotionRegions
+  // Ignore zones pushed by the hub: masked out of the trigger decision and the box finder.
+  int motionExclusionCount;
+  motion_regions::NormalizedRect motionExclusions[motion_regions::kMaxExclusions];
+  // Wi-Fi modem sleep between beacons: saves current, but slows every upload.
+  bool wifiPowerSave;
+  // Power the camera down (clock off) while a captured burst uploads: the
+  // running camera clock interferes with Wi-Fi on the Freenove S3.
+  bool pauseCameraDuringUpload;
+  // A median block brightness change beyond this fraction (either way) is a
+  // lighting change, not motion: the frame becomes the background. 0 = off.
+  float motionMaxGlobalShift;
   // Hub name looked up on the network (see hub_locator.h); serverIp is the fallback.
   // Keep this the last member: cfg is initialized positionally in app_config.cpp.
   char serverHost[64];
@@ -71,6 +90,10 @@ constexpr int kMaxBurstIntervalMs = 5000;
 constexpr int kMaxConsecutiveTriggersLimit = 100;
 constexpr int kMaxMotionBlocks = 64;
 constexpr int kMaxMotionSettleFrames = 20;
+constexpr int kMaxMotionRegions = motion_regions::kMaxRegions;
+constexpr int kMaxMotionExclusions = motion_regions::kMaxExclusions;
+constexpr int kMaxMotionRegionMinPixels = 100;
+constexpr int kMaxMotionRegionMergeGap = 10;
 
 extern Config cfg;
 extern bool sdReady;

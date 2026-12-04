@@ -18,9 +18,15 @@ $Sources = @(Get-ChildItem -Path (Join-Path $ProjectDir 'server') -Filter '*.py'
 if ($Sources.Count -eq 0) { throw 'No server modules found; update stopped.' }
 & scp @Sources "${Target}:birdserver/server/"
 if ($LASTEXITCODE -ne 0) { throw 'Server transfer failed; collection service has not been restarted.' }
-& scp (Join-Path $PSScriptRoot 'enable_pi_collection.sh') (Join-Path $PSScriptRoot 'pi_hotspot.sh') (Join-Path $PSScriptRoot 'birdhub_mode.sh') "${Target}:birdserver/deploy/"
+# Service and field-mode installers, plus the USB drive setup scripts (FAT32 or exFAT) so a
+# new drive or a remount can be set up on the Pi without a git checkout.
+$DeployScripts = @('enable_pi_collection.sh', 'pi_hotspot.sh', 'birdhub_mode.sh',
+                   'adopt_usb_storage.sh', 'enable_pi_usb_backup.sh', 'migrate_pi_captures_to_usb.sh') |
+    ForEach-Object { Join-Path $PSScriptRoot $_ }
+& scp @DeployScripts "${Target}:birdserver/deploy/"
 if ($LASTEXITCODE -ne 0) { throw 'Installer transfer failed; service has not been restarted.' }
-& scp (Join-Path $ProjectDir 'scripts/check_captures.py') "${Target}:birdserver/scripts/"
+# check_captures.py: power-cut damage scan. backup_pi_usb.py: drive check the USB scripts call.
+& scp (Join-Path $ProjectDir 'scripts/check_captures.py') (Join-Path $ProjectDir 'scripts/backup_pi_usb.py') "${Target}:birdserver/scripts/"
 if ($LASTEXITCODE -ne 0) { throw 'Script transfer failed; service has not been restarted.' }
 Write-Host 'Enabling collection through SSH. Enter your Pi sudo password if requested.'
 & ssh -t $Target "cd ~/birdserver && sudo bash deploy/enable_pi_collection.sh $DeploymentId"

@@ -157,13 +157,18 @@ def _flatten_camera_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
             timing = {}
             camera["timing"] = timing
         timing["frame_utc_estimate"] = _frame_utc_estimate(metadata)
-    return {
+    flattened = {
         "firmware_metadata_schema_version": metadata.get("schema_version"),
         "camera_id": camera_id_from_metadata(metadata),
         "camera_model": camera_model_from_metadata(metadata),
         "device": device,
         "camera": camera,
     }
+    # Camera-owned motion: the trigger, its boxes (motion.regions) and ignore zones.
+    # Only present on uploads from firmware that finds motion regions.
+    if isinstance(metadata.get("motion"), dict):
+        flattened["camera_motion"] = copy.deepcopy(metadata["motion"])
+    return flattened
 
 
 # Captures are filed by UTC day: <root>/YYYY/MM/DD/capture_<YYYYMMDD>T..._<id>.jpg
