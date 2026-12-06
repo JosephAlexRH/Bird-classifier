@@ -227,6 +227,18 @@ class HubCaptureOwnerTests(unittest.TestCase):
             self.assertFalse(self.service().sample_once())
         self.assertIn("mismatch", self.service().describe()["last_error"])
 
+    def test_disarmed_camera_owned_camera_is_flagged(self) -> None:
+        from server.empty_sampler import DISARMED_ERROR
+        self.client.post("/api/heartbeat", json=heartbeat({"motion_owner": "firmware", "motion_enabled": False}))
+        state = self.service().describe()
+        self.assertEqual(state["last_error"], DISARMED_ERROR)
+        self.assertFalse(state["camera_motion_armed"])
+        row = self.client.get("/api/hub/fleet").get_json()["cameras"][0]
+        self.assertEqual(row["capture"], "error")
+        self.assertIn("motion detection is off", row["last_error"])
+        self.client.post("/api/heartbeat", json=heartbeat({"motion_owner": "firmware", "motion_enabled": True}))
+        self.assertIsNone(self.service().describe()["last_error"])
+
     def test_pausing_capture_stops_the_sampler(self) -> None:
         self.client.post("/api/heartbeat", json=heartbeat({"motion_owner": "firmware"}))
         self.client.post(f"/api/cameras/{self.camera_id()}/pipeline", json={"capture_enabled": False})

@@ -2,7 +2,7 @@
 # Copy a tested model set to the Pi hub and restart it with those models, still in
 # collection mode (every frame saved). Run from the repository root on the laptop (WSL):
 #
-#   bash deploy/deploy_models.sh                                  # v5 set below; Pi found as birdhub.local, else the fallback IP
+#   bash deploy/deploy_models.sh                                  # model set below; Pi found as birdhub.local, else the fallback IP
 #   bash deploy/deploy_models.sh --pi jrussell@192.168.4.1        # Pi on its own hotspot
 #   bash deploy/deploy_models.sh --deployment-id feeder-tube-2    # new camera placement
 #   bash deploy/deploy_models.sh --no-code                        # models only, keep the Pi's server code
@@ -16,10 +16,12 @@ set -euo pipefail
 PI=""   # empty: birdhub.local, else the fallback IP in deploy/pi_address.sh
 DEPLOYMENT_ID="feeder-test"
 UPDATE_CODE=1
-NAME="v5_20261129"
+NAME="v5_isbird_v4_1_species"
 ISBIRD_DIR="Models/runs/esp32_classifiers_v5_20261129T152843Z/isbird"
 LOCALIZER_DIR="Models/Multi_Object_Detector/runs/esp32_roi_detector_v4_128_20261128T190235Z/selected_model"
-SPECIES_DIR="Models/runs/esp32_species_v5_cv_20261129T160038Z"
+# Species v4.1-CV, not v5-CV: v5 regressed (frame macro recall 0.64 vs 0.89, visit-track
+# 0.73 vs 0.97; training-and-deployment plan, 2 Dec 2026).
+SPECIES_DIR="Models/runs/esp32_species_v4_1_cv_20261119T165807Z"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

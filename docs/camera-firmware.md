@@ -220,7 +220,12 @@ uses it to decide how to treat the camera (`server/empty_sampler.py`):
 - **Camera-owned** (`firmware`): the hub does not poll the camera for motion. The
   camera uploads its own bursts, and the hub only takes an empty-scene sample
   (`GET /capture`, saved with `source: "empty_sample"`) when no upload has
-  arrived for `empty_sample_seconds`. `0` turns the samples off.
+  arrived for `empty_sample_seconds`. `0` turns the samples off. If the camera
+  reports `motion_enabled: false` (camera-owned but disarmed, so nothing is
+  captured), the Fleet tab shows the camera in error with that message and the run
+  log records `camera_motion_disarmed`. The camera tab's **Use camera-owned
+  capture** button arms it; **Use Pi-owned capture** hands capture back to the hub.
+  Saving the analysis area no longer changes who captures.
 - **Hub-owned** (`pi`, or no heartbeat yet): the hub runs its usual motion
   poller, which needs `onboard_motion_detection: false` on the camera.
 

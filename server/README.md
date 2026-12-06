@@ -815,10 +815,24 @@ Cameras find the new board as `birdhub.local`; from Windows use
 deploy scripts look up `birdhub.local` and fall back to the IP in `deploy/pi_address.ps1`
 (`deploy/pi_address.sh` for the bash scripts); update that fallback if the Pi's address changes.
 
-## Detector-only field collection and Pi review
+## Field collection and Pi review
 
-Use `--collection-mode` on the Pi for dataset collection. This skips loading and
-running the species model. Camera acquisition runs independently from detector
+Use `--collection-mode` on the Pi for dataset collection. It works with either
+model stack: the detector, or the is-bird + localiser stack that
+`deploy/deploy_models.sh` installs. On the is-bird stack the candidate crops come
+from the localiser's boxes on bird frames (at its deployment threshold, scenery
+boxes left out); `collection.boxes_from` in each inference record says which.
+
+The species model is not loaded at start-up. Tick **Species model** in Hub
+settings (or use the **Dataset collection preset**, which turns it on when it is
+installed) to run it. It runs in **shadow mode** by default (`species_shadow`):
+every frame's species scores are saved (`species_mode: "shadow"`), but nothing is
+labelled from them. Visits stay "needs review" with reason `species_shadow` and
+keep the decision the contract would have made under `result.shadow`, so a field
+run can be scored against human review before automatic labels are switched on.
+Untick **Species in shadow mode** to let visits auto-label.
+
+Camera acquisition runs independently from detector
 inference at `--motion-poll-seconds` (two seconds is a starting point, not a
 guaranteed rate). Every acquired JPEG and its original acquisition sidecar are
 retained, including empty, uncertain and failed-inference examples. A camera has

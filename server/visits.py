@@ -181,6 +181,9 @@ class VisitTracker:
         self.log_path = Path(log_path) if log_path is not None else None
         self.gap_seconds = float(gap_seconds)
         self.automation = automation
+        # Species in shadow mode (plan A6): visits are never auto-labelled; the decision
+        # the contract would have made is kept under result.shadow for later comparison.
+        self.shadow = False
         self._open: dict[str, _OpenVisit] = {}
         self._lock = threading.Lock()
 
@@ -223,6 +226,12 @@ class VisitTracker:
 
     def summary(self, visit: _OpenVisit) -> dict[str, Any]:
         mean = mean_probabilities(visit.species_rows)
+        result = (decide(mean, list(visit.labels or ()), self.automation, n_frames=len(visit.species_rows))
+                  if mean else {"decision": "review", "reason": "no_species_scores"})
+        if self.shadow and mean:
+            result = {**{k: v for k, v in result.items() if k not in ("decision", "label", "reason")},
+                      "decision": "review", "label": None, "reason": "species_shadow",
+                      "shadow": {k: result.get(k) for k in ("decision", "label", "reason") if k in result}}
         return {
             "schema_version": VISIT_SCHEMA_VERSION, "visit_id": visit.visit_id, "camera": visit.camera,
             "deployment_id": visit.last.deployment_id or "", "start": visit.first_time.isoformat(),
@@ -230,8 +239,7 @@ class VisitTracker:
             "captures": len(visit.captures), "capture_ids": visit.captures,
             "species_frames": len(visit.species_rows),
             "species_labels": list(visit.labels or ()), "species_mean_probabilities": mean,
-            "result": (decide(mean, list(visit.labels or ()), self.automation, n_frames=len(visit.species_rows))
-                       if mean else {"decision": "review", "reason": "no_species_scores"}),
+            "result": result, "species_mode": "shadow" if self.shadow else "live",
             "gap_seconds": self.gap_seconds, "source": "live",
         }
 
@@ -244,6 +252,20 @@ class VisitTracker:
                 handle.flush()
                 os.fsync(handle.fileno())
         return record
+
+
+def species_ran(inference: dict[str, Any] | None) -> bool:
+    return isinstance(inference, dict) and bool(inference.get("species") or inference.get("species_top_k"))
+
+
+def mark_species_mode(inference: dict[str, Any], shadow: bool) -> None:
+    """Record whether a frame's species result may be used for labels (plan A6).
+
+    In shadow mode species still runs and is stored, but nothing is labelled from it:
+    visits stay "review" and keep the would-be decision under ``shadow``.
+    """
+    if species_ran(inference):
+        inference["species_mode"] = "shadow" if shadow else "live"
 
 
 def _species_row(inference: dict[str, Any] | None) -> tuple[tuple[str, ...], list[float]] | None:

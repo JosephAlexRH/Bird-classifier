@@ -19,6 +19,11 @@ from typing import Any, Callable
 CHECK_SECONDS = 5.0
 
 
+DISARMED_ERROR = ("Camera owns motion but its motion detection is off, so nothing is being captured. "
+                  "Arm it (POST /mode {\"mode\": \"motion\"}, or set motion_enabled: true), or switch the "
+                  "camera to Pi-owned capture.")
+
+
 class EmptySceneSampler:
     owner = "camera"
 
@@ -36,6 +41,7 @@ class EmptySceneSampler:
         clock: Callable[[], float] = time.monotonic,
         check_seconds: float = CHECK_SECONDS,
         reported_owner: Callable[[], str | None] = lambda: None,
+        reported_armed: Callable[[], bool | None] = lambda: None,
     ) -> None:
         self.camera_url = camera_url
         self.camera_registry_id = camera_registry_id
@@ -48,6 +54,7 @@ class EmptySceneSampler:
         self._clock = clock
         self._check_seconds = check_seconds
         self._reported_owner = reported_owner
+        self._reported_armed = reported_armed
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
@@ -126,11 +133,16 @@ class EmptySceneSampler:
         with self._state_lock:
             since_upload = None if self.last_upload_at is None else round(now - self.last_upload_at, 1)
             since_sample = None if self.last_sample_at is None else round(now - self.last_sample_at, 1)
+            armed = self._reported_armed()
+            # A camera that owns motion but has it switched off captures nothing, and the
+            # hub is not polling it either: say so instead of looking healthy.
+            error = DISARMED_ERROR if armed is False else self.last_error
             return {
                 "running": self.running,
                 "camera_id": self.expected_camera_id,
                 "capture_owner": "camera",
                 "camera_reported_owner": self._reported_owner(),
+                "camera_motion_armed": armed,
                 "polling": False,
                 "empty_sample_seconds": self.empty_sample_seconds,
                 "uploads_seen": self.uploads_seen,
@@ -138,5 +150,5 @@ class EmptySceneSampler:
                 "seconds_since_upload": since_upload,
                 "empty_samples_taken": self.samples_taken,
                 "seconds_since_empty_sample": since_sample,
-                "last_error": self.last_error,
+                "last_error": error,
             }

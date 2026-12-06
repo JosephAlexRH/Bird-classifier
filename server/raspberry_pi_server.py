@@ -43,7 +43,7 @@ try:
     from .motion_crop import (MotionConfig, camera_motion_record, exclusion_bounds, motion_crops,
                               rgb_to_gray, select_motion_crop, validate_exclusions)
     from .analysis_queue import AnalysisQueue
-    from .visits import CaptureRef
+    from .visits import CaptureRef, mark_species_mode
     from .roi_control import ROI_CONTROL_JS
     from .fleet_monitor import FleetMonitor, register_fleet_routes
     from .exclusion_sync import ExclusionSync
@@ -75,7 +75,7 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
     from motion_crop import (MotionConfig, camera_motion_record, exclusion_bounds, motion_crops,
                              rgb_to_gray, select_motion_crop, validate_exclusions)
     from analysis_queue import AnalysisQueue
-    from visits import CaptureRef
+    from visits import CaptureRef, mark_species_mode
     from roi_control import ROI_CONTROL_JS
     from fleet_monitor import FleetMonitor, register_fleet_routes
     from exclusion_sync import ExclusionSync
@@ -399,6 +399,8 @@ def create_app(
     })
     collection_mode = hub_settings.value["collection_mode"]
     motion_poll_seconds = hub_settings.value["poll_seconds"]
+    if visit_tracker is not None:
+        visit_tracker.shadow = hub_settings.value["species_shadow"]
     if inference_engine is not None:
         if callable(getattr(inference_engine, "set_species_enabled", None)):
             inference_engine.set_species_enabled(hub_settings.value["species_enabled"])
@@ -473,6 +475,8 @@ def create_app(
     # camera.motion_owner; older firmware only motion_enabled, which it forces
     # off unless it owns motion, so true there also means "firmware".
     reported_owners: dict[str, str] = {}
+    # Whether a camera-owned camera has its motion detection armed (heartbeat camera.motion_enabled).
+    reported_armed: dict[str, bool] = {}
 
     def reported_motion_owner(payload: dict[str, Any]) -> str | None:
         camera_state = payload.get("camera")
@@ -505,6 +509,15 @@ def create_app(
         camera, change = sync_registry_from_heartbeat(registry, payload, remote_addr, log=registry_log)
         owner_changed = False
         if camera is not None:
+            camera_state = payload.get("camera") if isinstance(payload.get("camera"), dict) else {}
+            armed = camera_state.get("motion_enabled")
+            if camera_state.get("motion_owner") == "firmware" and isinstance(armed, bool):
+                if reported_armed.get(camera["id"]) != armed:
+                    run_log.write("camera_motion_armed" if armed else "camera_motion_disarmed",
+                                  camera_registry_id=camera["id"], camera_name=camera.get("name"))
+                reported_armed[camera["id"]] = armed
+            else:
+                reported_armed.pop(camera["id"], None)
             owner = reported_motion_owner(payload)
             if owner is not None and reported_owners.get(camera["id"]) != owner:
                 before = effective_capture_owner(camera["id"])
@@ -738,6 +751,7 @@ def create_app(
                 except ImportError:
                     from collection import export_bird_crops
                 inference["collection"] = export_bird_crops(destination, inference)
+            mark_species_mode(inference, hub_settings.value["species_shadow"])
             attach_visit(destination, inference)
             write_inference_record(destination, inference)
             return classification, error, inference
@@ -861,6 +875,7 @@ def create_app(
             save=empty_sample_saver(camera),
             camera_lock=registry.operation_lock(camera["id"]),
             reported_owner=lambda camera_id=camera["id"]: reported_owners.get(camera_id),
+            reported_armed=lambda camera_id=camera["id"]: reported_armed.get(camera_id),
         )
         service.start()
         motion_services[camera["id"]] = service
@@ -914,6 +929,7 @@ def create_app(
                if hub_settings.camera_exclusions(camera["id"]) else {}),
             motion_triggered=hub_settings.value['motion_triggered'],
             empty_sample_seconds=hub_settings.value['empty_sample_seconds'],
+            **({"species_shadow": True} if hub_settings.value["species_shadow"] else {}),
             **({"visit_tracker": visit_tracker} if visit_tracker is not None else {}),
             **({"static_box_filter": False} if not static_box_filter else {}),
         )
@@ -1089,6 +1105,8 @@ def create_app(
             collection_mode = proposed["collection_mode"]
             motion_poll_seconds = proposed["poll_seconds"]
             app.config["COLLECTION_MODE"] = collection_mode
+            if visit_tracker is not None:
+                visit_tracker.shadow = proposed["species_shadow"]
             sync_motion_services()
             run_log.write("pipeline_settings", camera_registry_id=camera_id, previous=previous, settings=proposed)
         except Exception:
@@ -1104,6 +1122,8 @@ def create_app(
             collection_mode = previous["collection_mode"]
             motion_poll_seconds = previous["poll_seconds"]
             app.config["COLLECTION_MODE"] = collection_mode
+            if visit_tracker is not None:
+                visit_tracker.shadow = previous["species_shadow"]
             sync_motion_services()
             # If a long-running interpreter has not returned yet, resume the
             # previous capture policy once it finishes, without a second click.
@@ -1968,7 +1988,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--top-k", type=int, default=5, help="Number of species guesses to retain")
     parser.add_argument("--collection-mode", action="store_true",
-                        help="Detector only; retain every processed frame and export unlabelled candidate bird crops")
+                        help="Retain every processed frame and export unlabelled candidate bird crops. Works with "
+                        "the detector or the is-bird + localiser stack; species starts off (turn it on in Hub "
+                        "settings, where it runs in shadow mode: recorded, never used for labels)")
     parser.add_argument("--deployment-id", default="",
                         help="Scene/deployment identifier recorded for grouping data; change when cameras move")
     parser.add_argument(

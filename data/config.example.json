@@ -35,7 +35,7 @@
   "idle_power_down_s": 30,
   "status_led": "boot",
   "keep_reference_after_trigger": true,
-  "max_consecutive_triggers": 10,
+  "max_consecutive_triggers": 3,
   "buffer_uploads_to_sd": true,
   "motion_roi": {
     "x": 0.0,

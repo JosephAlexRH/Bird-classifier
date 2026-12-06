@@ -28,7 +28,7 @@ try:
     from .capture_storage import CaptureStore, parse_camera_metadata
     from .collection import export_bird_crops
     from .scene_background import SceneBackground
-    from .visits import CaptureRef, VisitTracker
+    from .visits import CaptureRef, VisitTracker, mark_species_mode
     from .motion_crop import (
         MotionConfig,
         RunningMedianBackground,
@@ -56,7 +56,7 @@ except ImportError:  # Direct execution support.
     from capture_storage import CaptureStore, parse_camera_metadata
     from collection import export_bird_crops
     from scene_background import SceneBackground
-    from visits import CaptureRef, VisitTracker
+    from visits import CaptureRef, VisitTracker, mark_species_mode
     from motion_crop import (
         MotionConfig,
         RunningMedianBackground,
@@ -136,6 +136,7 @@ class MotionService:
         settings_revision: int = 0,
         motion_triggered: bool = False,
         empty_sample_seconds: float = 0,
+        species_shadow: bool = False,
         visit_tracker: "VisitTracker | None" = None,
         static_box_filter: bool = True,
         empty_reference_seconds: float = DEFAULT_REFERENCE_INTERVAL_SECONDS,
@@ -174,6 +175,7 @@ class MotionService:
         self.settings_revision = settings_revision
         self.motion_triggered = motion_triggered
         self.empty_sample_seconds = empty_sample_seconds
+        self.species_shadow = species_shadow
         self.last_empty_sample_at = None
         self._process_lock = threading.Lock()
         self.background: RunningMedianBackground | None = None
@@ -409,6 +411,7 @@ class MotionService:
                     inference["detector"] = detector_record
             threshold = float(getattr(self.engine, "bird_threshold", inference.get("bird_threshold", 0.5)))
             inference["hub_pipeline"] = self.pipeline_snapshot()
+            mark_species_mode(inference, self.species_shadow)
             if background_before is not None:
                 admitted = self.background.adapt(gray, motion, now)
             else:
@@ -714,6 +717,7 @@ class MotionService:
                 'motion_max_regions': self.config.maximum_regions,
                 'exclusion_zones': len(self.exclusions),
                 "species_enabled": getattr(self.engine, "species", None) is not None,
+                "species_shadow": self.species_shadow,
                 "poll_seconds": self.poll_seconds}
 
     def describe(self) -> dict[str, Any]:

@@ -114,10 +114,22 @@ def export_bird_crops(image_path: Path, inference: dict[str, Any], *, reviewed: 
     if inference.get("status") != "complete":
         return {"status": "inference_error", "crops": [], "review_status": "unreviewed"}
     detector = inference.get("detector") or {}
-    threshold = detector.get("threshold", inference.get("bird_threshold", 0.5))
+    localizer = inference.get("localizer") or {}
+    if detector:
+        boxes_from, threshold = "detector", detector.get("threshold", inference.get("bird_threshold", 0.5))
+        detections = detector.get("detections") or []
+    elif localizer.get("role") == "bird_frame" and inference.get("is_bird") is True:
+        # Is-bird + localiser stack (plan A6): the localiser's boxes on a bird frame, at
+        # its deployment threshold; boxes marked static (scenery) are not birds.
+        boxes_from = "localizer"
+        threshold = (inference.get("species") or {}).get(
+            "box_threshold", (localizer.get("model") or {}).get("deployment_threshold", 0.5))
+        detections = [d if isinstance(d, dict) and not d.get("static") else {} for d in localizer.get("detections") or []]
+    else:
+        boxes_from, threshold, detections = None, None, []
     rgb = None
     crops = []
-    for index, detection in enumerate(detector.get("detections") or []):
+    for index, detection in enumerate(detections):
         score, box = detection.get("score"), detection.get("box")
         if not isinstance(score, (int, float)) or not math.isfinite(score) or score < threshold:
             continue
@@ -163,6 +175,8 @@ def export_bird_crops(image_path: Path, inference: dict[str, Any], *, reviewed: 
         "box_source": "human_review" if reviewed else "model_prediction", "original_image": image_path.name,
         "original_sha256": hashlib.sha256(image_path.read_bytes()).hexdigest(),
         "detector_sha256": detector.get("model_sha256"), "threshold": threshold,
+        "boxes_from": boxes_from,
+        **({"localizer_sha256": (localizer.get("model") or {}).get("sha256")} if boxes_from == "localizer" else {}),
         "pixel_policy": "native_resolution_tight_box_no_padding_no_resize",
         "crops": crops,
     }

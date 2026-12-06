@@ -21,7 +21,8 @@ CAPTURE_OWNERS = ("auto", "pi", "camera")
 
 
 class HubSettings:
-    BOOL_FIELDS = {"capture_enabled", "collection_mode", "detector_enabled", "species_enabled", "motion_localization_enabled", "motion_triggered"}
+    BOOL_FIELDS = {"capture_enabled", "collection_mode", "detector_enabled", "species_enabled", "species_shadow",
+                   "motion_localization_enabled", "motion_triggered"}
     NUMERIC_LIMITS = {'poll_seconds': (.25, 3600), 'detector_threshold': (0, 1),
                       'motion_threshold': (1, 128), 'motion_minimum_area': (1, 1000000),
                       'empty_sample_seconds': (0, 86400), 'motion_max_regions': (1, MAXIMUM_REGIONS)}
@@ -33,6 +34,9 @@ class HubSettings:
             "collection_mode": False, "detector_enabled": True, "species_enabled": False,
             "motion_localization_enabled": True, "poll_seconds": 2.0,
             "detector_threshold": .5, "per_camera": {}, **defaults}
+        # Species results are recorded but never used for labels until a species model
+        # has passed its field checks (plan A6, Part E).
+        self.value.setdefault("species_shadow", True)
         self.value.update({'motion_triggered': True, 'motion_threshold': 20,
                            'motion_minimum_area': 100, 'empty_sample_seconds': 300,
                            'motion_max_regions': 4})
