@@ -40,7 +40,10 @@ try:
     from .capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, iter_capture_files_newest_first, parse_camera_metadata
     from .laptop_test_server import camera_url_argument, normalize_camera_url
     from .pi_motion import MotionService
-    from .motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
+    from .motion_crop import (MotionConfig, camera_motion_record, exclusion_bounds, motion_crops,
+                              rgb_to_gray, select_motion_crop, validate_exclusions)
+    from .analysis_queue import AnalysisQueue
+    from .visits import CaptureRef
     from .roi_control import ROI_CONTROL_JS
     from .fleet_monitor import FleetMonitor, register_fleet_routes
     from .exclusion_sync import ExclusionSync
@@ -69,7 +72,10 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
     from capture_storage import METADATA_HEADER, CaptureStore, capture_files, is_jpeg, iter_capture_files_newest_first, parse_camera_metadata
     from laptop_test_server import camera_url_argument, normalize_camera_url
     from pi_motion import MotionService
-    from motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
+    from motion_crop import (MotionConfig, camera_motion_record, exclusion_bounds, motion_crops,
+                             rgb_to_gray, select_motion_crop, validate_exclusions)
+    from analysis_queue import AnalysisQueue
+    from visits import CaptureRef
     from roi_control import ROI_CONTROL_JS
     from fleet_monitor import FleetMonitor, register_fleet_routes
     from exclusion_sync import ExclusionSync
@@ -108,6 +114,11 @@ def is_parked(camera: dict[str, Any]) -> bool:
 CAPTURE_ROI_SOURCE = "capture_sidecar.camera.requested.motion.roi"
 DEFAULT_MOTION_POLL_SECONDS = 0.25
 DEFAULT_MOTION_TIMEOUT_SECONDS = 2.0
+# Frames that are not part of a bird visit: periodic empty-scene samples, manual
+# test captures, background calibration.
+VISITLESS_SOURCES = frozenset({"empty_sample", "manual", "background_calibration"})
+# How often the idle classifier closes visits of cameras that went quiet.
+VISIT_CLOSE_CHECK_SECONDS = 30.0
 
 
 PI_DASHBOARD_HTML = r"""
@@ -347,6 +358,8 @@ def create_app(
     visit_tracker: Any | None = None,
     static_box_filter: bool = True,
     camera_config_poster: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    analysis_queue_depth: int = 60,
+    analysis_max_lag_seconds: float = 300.0,
 ) -> Flask:
     """Create the receiver/classifier app, with optional ESP32 camera controls."""
     app = Flask(__name__)
@@ -528,7 +541,9 @@ def create_app(
         "classification": None,
         "inference": read_inference_record(existing[-1]) if existing else None,
     }
-    pending: queue.Queue[Path] = queue.Queue()
+    # Every upload is saved before it is queued; when analysis lags, the oldest
+    # frames are skipped (still saved, counted and grouped into visits).
+    pending = AnalysisQueue(analysis_queue_depth, analysis_max_lag_seconds)
     app.config["CLASSIFICATION_QUEUE"] = pending
     app.config["MOTION_SERVICE"] = None
     app.config["MOTION_SERVICES"] = {}
@@ -577,6 +592,47 @@ def create_app(
                 record["detector"] = detector_record
         return record
 
+    def upload_exclusions(sidecar: dict[str, Any]) -> list[dict[str, float]]:
+        # The hub's per-camera ignore zones are the source of truth; the camera's own
+        # copy (sent with the upload) covers a camera the hub does not know.
+        registry_id = sidecar.get("camera_registry_id")
+        zones = hub_settings.camera_exclusions(registry_id) if registry_id else []
+        if not zones:
+            camera_motion = sidecar.get("camera_motion")
+            zones = camera_motion.get("exclusions") if isinstance(camera_motion, dict) else None
+        try:
+            return validate_exclusions(zones)
+        except ValueError:
+            return []
+
+    def attach_visit(destination: Path, inference: dict[str, Any]) -> None:
+        """Group a camera-owned upload into a visit, as Pi-polled frames are (plan A5)."""
+        if visit_tracker is None:
+            return
+        try:
+            sidecar = json.loads(destination.with_suffix(".json").read_text(encoding="utf-8"))
+            if sidecar.get("source") in VISITLESS_SOURCES:
+                return
+            device = sidecar.get("device") if isinstance(sidecar.get("device"), dict) else {}
+            camera_id = sidecar.get("camera_id") or device.get("camera_id") or sidecar.get("camera_registry_id")
+            inference["visit"] = visit_tracker.observe(
+                CaptureRef(sidecar.get("capture_id") or destination.stem, camera_id,
+                           sidecar.get("deployment_id"), device.get("boot_id")), inference)
+        except Exception as error:  # visits are derived data; never lose an analysis over them
+            inference["visit"] = {"status": "error", "error": str(error)}
+
+    def skipped_record(destination: Path, reason: str, waited: float) -> dict[str, Any]:
+        record = {"schema_version": INFERENCE_SCHEMA_VERSION, "status": "skipped", "reason": reason,
+                  "is_bird": None, "classification": None, "waited_seconds": round(waited, 1),
+                  "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                  "capture_id": destination.stem,
+                  "image": {"filename": destination.name,
+                            "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()},
+                  "camera_provenance": camera_provenance(destination)}
+        attach_visit(destination, record)
+        write_inference_record(destination, record)
+        return record
+
     def run_classifier(
         destination: Path,
     ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
@@ -613,11 +669,18 @@ def create_app(
                             motion = loaded
                         else:
                             raise ValueError("Existing motion record does not match the stored capture")
-                    if motion is None:
-                        motion = select_motion_crop(rgb_to_gray(rgb), None, roi)
-                    bounds = motion["selection"]["final_bounds_px"]
                     sidecar_path = destination.with_suffix(".json")
                     sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                    zones = upload_exclusions(sidecar)
+                    if motion is None:
+                        camera_motion = sidecar.get("camera_motion")
+                        if isinstance(camera_motion, dict) and camera_motion.get("regions"):
+                            # The camera found the motion itself (plan A5): its boxes are the crops.
+                            motion = camera_motion_record(camera_motion, roi, int(rgb.shape[1]),
+                                                          int(rgb.shape[0]), exclusions=zones)
+                        else:
+                            motion = select_motion_crop(rgb_to_gray(rgb), None, roi)
+                    bounds = motion["selection"]["final_bounds_px"]
                     if not motion_path.is_file():
                         motion["capture"] = {
                             "capture_id": destination.stem,
@@ -638,8 +701,12 @@ def create_app(
                         "selected_crop": {key: bounds[key] for key in ("left", "top", "right", "bottom")},
                         "crop_source": SELECTED_CROP_SOURCE,
                     }
-                    if getattr(inference_engine, "supports_multi_crop", False) and motion_crops(motion)[1:]:
-                        kwargs["extra_crops"] = motion_crops(motion)[1:]
+                    if getattr(inference_engine, "supports_multi_crop", False):
+                        if motion_crops(motion)[1:]:
+                            kwargs["extra_crops"] = motion_crops(motion)[1:]
+                        if zones:
+                            kwargs["exclude_regions"] = exclusion_bounds(
+                                zones, int(rgb.shape[1]), int(rgb.shape[0]))
                 with inference_lock:
                     if not hub_settings.value["detector_enabled"]:
                         return disabled_result()
@@ -671,6 +738,7 @@ def create_app(
                 except ImportError:
                     from collection import export_bird_crops
                 inference["collection"] = export_bird_crops(destination, inference)
+            attach_visit(destination, inference)
             write_inference_record(destination, inference)
             return classification, error, inference
         except Exception as error:  # Inference failure must not discard a valid field image.
@@ -682,8 +750,22 @@ def create_app(
         # Deferred uploads are classified here, one at a time, so the camera never
         # waits on inference and a burst simply lengthens this queue.
         while True:
-            destination = pending.get()
             try:
+                destination, skip_reason, waited = pending.get(timeout=VISIT_CLOSE_CHECK_SECONDS)
+            except queue.Empty:
+                if visit_tracker is not None:
+                    try:
+                        visit_tracker.close_stale()  # end visits of cameras that went quiet
+                    except OSError:
+                        pass
+                continue
+            try:
+                if skip_reason is not None:
+                    try:
+                        count_frame(destination, None, skipped_record(destination, skip_reason, waited))
+                    except Exception as error:  # noqa: BLE001
+                        print(f"Could not record skipped analysis for {destination.name}: {error}", flush=True)
+                    continue
                 classification, classification_error, inference = run_classifier(destination)
                 count_frame(destination, None, inference)
                 with state_lock:
@@ -1754,6 +1836,7 @@ def create_app(
                 "storage_total_bytes": disk.total,
                 "uptime_seconds": round(now - hub_started),
                 "queue": pending.unfinished_tasks + sum(s.get("inference_waiting", 0) for s in services.values()),
+                "analysis": pending.stats(),
                 "models": {"bird": bool(models.get("detector") or models.get("is_bird")),
                            "localizer": bool(models.get("localizer")),
                            "species": bool(models.get("species"))},
@@ -1852,6 +1935,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--visit-gap-seconds", type=float, default=120.0,
                         help="Captures from one camera closer than this form one visit (default: 120)")
     parser.add_argument("--no-visits", action="store_true", help="Do not track visits or write visits.jsonl")
+    parser.add_argument("--analysis-queue-depth", type=int, default=60,
+                        help="Frames waiting for analysis before the oldest are skipped (saved, not "
+                        "analysed); 0 = no limit (default: 60)")
+    parser.add_argument("--analysis-max-lag", type=float, default=300.0,
+                        help="Seconds a frame may wait for analysis before it is skipped; 0 = no limit "
+                        "(default: 300)")
     parser.add_argument("--no-static-box-filter", action="store_true",
                         help="Classify every localiser box, even ones that also appear on empty frames "
                         "(scenery such as a shrub or the feeder tube); see server/static_boxes.py")
@@ -1978,6 +2067,8 @@ if __name__ == "__main__":
         collection_mode=args.collection_mode,
         deployment_id=args.deployment_id,
         visit_tracker=visit_tracker,
+        analysis_queue_depth=args.analysis_queue_depth,
+        analysis_max_lag_seconds=args.analysis_max_lag,
         static_box_filter=not args.no_static_box_filter,
     )
     try:

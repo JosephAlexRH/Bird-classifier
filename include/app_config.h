@@ -19,6 +19,10 @@ struct CameraSensorProfile {
   int framesize;
   int jpegQuality;
   int xclkHz;
+  // Darkness gate (plan A3): motion pauses while the ROI's mean brightness
+  // (0-255, 80x60 grey) stays below this. Per sensor because the tone curves
+  // differ. 0 = never pause.
+  int motionDarkLuma;
 };
 
 struct Config {
@@ -79,12 +83,18 @@ struct Config {
   // A median block brightness change beyond this fraction (either way) is a
   // lighting change, not motion: the frame becomes the background. 0 = off.
   float motionMaxGlobalShift;
+  // Darkness gate timing: brightness must stay past the limit this long before
+  // motion pauses or resumes, and while paused frames are checked this often.
+  int motionDarkHoldS;
+  int motionDarkCheckMs;
   // Hub name looked up on the network (see hub_locator.h); serverIp is the fallback.
   // Keep this the last member: cfg is initialized positionally in app_config.cpp.
   char serverHost[64];
 };
 
 constexpr int kMaxBurstCount = 10;
+constexpr int kMaxMotionDarkHoldS = 3600;
+constexpr int kMotionDarkHysteresis = 8;  // brightness steps above the limit needed to resume
 constexpr int kMaxIdlePowerDownS = 86400;
 constexpr int kMaxBurstIntervalMs = 5000;
 constexpr int kMaxConsecutiveTriggersLimit = 100;

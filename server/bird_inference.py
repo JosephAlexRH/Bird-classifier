@@ -1329,7 +1329,8 @@ class BirdInferenceEngine:
 
     # infer() accepts box_filter / empty_reference_crop (see server/static_boxes.py).
     supports_static_boxes = True
-    # The detector path accepts extra_crops (several motion regions) and exclude_regions.
+    # Both the detector path and the is-bird (selected-crop) + localiser path accept
+    # extra_crops (several motion regions) and exclude_regions.
     supports_multi_crop = True
 
     def __init__(
@@ -1618,10 +1619,14 @@ class BirdInferenceEngine:
         and record the boxes under ``localizer`` with role ``empty_reference``, so the caller
         can learn where the localiser fires on scenery.
 
-        Detector contracts only: ``extra_crops`` are further crops (same pixel format as
-        ``selected_crop``) the detector also runs on, one invocation each; their boxes are merged
-        with the primary crop's in full-frame pixels. Detections centred inside any
-        ``exclude_regions`` pixel rectangle are dropped before the bird decision.
+        ``extra_crops`` are further crops (same pixel format as ``selected_crop``):
+        - Detector contracts run the detector on each, one invocation each, and merge the boxes
+          with the primary crop's in full-frame pixels. Detections centred inside any
+          ``exclude_regions`` pixel rectangle are dropped before the bird decision.
+        - Selected-crop is-bird contracts run is-bird on each; the frame is a bird frame if any
+          crop is (the best crop's score is reported, all of them under ``is_bird_crops``). The
+          localiser then searches every bird crop, merges the boxes, and drops boxes centred in
+          ``exclude_regions`` before species runs.
 
         Crop-aware is-bird contracts require both keyword arguments.  The species
         model intentionally remains a whole-frame letterbox model: its training
@@ -1861,6 +1866,14 @@ class BirdInferenceEngine:
             is_bird_rgb = rgb
             left, top, right, bottom = 0, 0, int(rgb.shape[1]), int(rgb.shape[0])
         selected_bounds = (left, top, right, bottom)
+        # Several motion regions (plan A5): is-bird runs on each crop, the frame is a bird
+        # frame if any crop is, and the localiser then searches every bird crop.
+        crops = [selected_bounds]
+        if geometry == SELECTED_CROP_GEOMETRY:
+            for extra in extra_crops or ():
+                bounds = validate_selected_crop(extra, int(rgb.shape[1]), int(rgb.shape[0]))
+                if bounds not in crops:
+                    crops.append(bounds)
         bird_pixels = letterbox_array(is_bird_rgb, self.is_bird.image_size)
         # Never pass ROI-cropped pixels to the whole-frame species classifier.
         species_pixels = None
@@ -1872,15 +1885,29 @@ class BirdInferenceEngine:
             )
         preprocess_ms = (time.perf_counter() - preprocess_started) * 1000
 
-        bird_started = time.perf_counter()
-        bird_raw, bird_values = self.is_bird.predict(bird_pixels)
-        bird_ms = (time.perf_counter() - bird_started) * 1000
-        bird_probability = min(1.0, max(0.0, float(bird_values[0])))
-        raw_output = int(bird_raw[0]) if self.is_bird.output_is_quantized else None
-        if self.raw_output_threshold is not None:
-            is_bird = raw_output >= self.raw_output_threshold
-        else:
-            is_bird = bird_probability >= self.bird_threshold
+        bird_ms = 0.0
+        crop_results: list[dict[str, Any]] = []
+        for index, (crop_left, crop_top, crop_right, crop_bottom) in enumerate(crops):
+            if index:
+                letterbox_started = time.perf_counter()
+                pixels = letterbox_array(rgb[crop_top:crop_bottom, crop_left:crop_right], self.is_bird.image_size)
+                preprocess_ms += (time.perf_counter() - letterbox_started) * 1000
+            else:
+                pixels = bird_pixels
+            bird_started = time.perf_counter()
+            crop_raw, crop_values = self.is_bird.predict(pixels)
+            bird_ms += (time.perf_counter() - bird_started) * 1000
+            probability = min(1.0, max(0.0, float(crop_values[0])))
+            raw = int(crop_raw[0]) if self.is_bird.output_is_quantized else None
+            decision = (raw >= self.raw_output_threshold if self.raw_output_threshold is not None
+                        else probability >= self.bird_threshold)
+            crop_results.append({"bounds": (crop_left, crop_top, crop_right, crop_bottom),
+                                 "probability": probability, "raw": raw, "is_bird": bool(decision)})
+        best = max(crop_results, key=lambda r: (r["is_bird"], r["probability"]))
+        bird_probability, raw_output, is_bird = best["probability"], best["raw"], best["is_bird"]
+        selected_bounds = best["bounds"]
+        bird_crops = [r["bounds"] for r in crop_results if r["is_bird"]] or [selected_bounds]
+        localizer_excluded = 0
 
         localizer_ms = 0.0
         localizations: list[dict[str, Any]] = []
@@ -1892,7 +1919,10 @@ class BirdInferenceEngine:
         if self.species is not None and self.species_contract is not None and is_bird:
             if self.localizer is not None:
                 localizer_started = time.perf_counter()
-                localizations = self.localizer.localise(rgb, selected_bounds)
+                per_crop = [self.localizer.localise(rgb, crop) for crop in bird_crops]
+                localizations = (per_crop[0] if len(per_crop) == 1 else merge_crop_detections(
+                    per_crop, self.localizer._spec.nms_iou, self.localizer._spec.max_detections * len(per_crop)))
+                localizations, localizer_excluded = drop_excluded_detections(localizations, exclude_regions)
                 localizer_ms = (time.perf_counter() - localizer_started) * 1000
                 if box_filter is not None and localizations:
                     localizations, static_summary = box_filter(localizations)
@@ -1980,10 +2010,17 @@ class BirdInferenceEngine:
             result["species"] = species_block
             result["localizer"] = {"role": "bird_frame", "detections": localizations,
                                    "model": self.localizer.describe() if self.localizer is not None else None}
+            if exclude_regions:
+                result["localizer"]["excluded_detections"] = localizer_excluded
             if static_summary is not None:
                 result["localizer"]["static_filter"] = static_summary
         elif empty_reference is not None:
             result["localizer"] = empty_reference
+        if len(crop_results) > 1:
+            result["is_bird_crops"] = [
+                {"pixel_bounds": dict(zip(("left", "top", "right", "bottom"), r["bounds"])),
+                 "bird_probability": r["probability"], "raw_output": r["raw"], "is_bird": r["is_bird"]}
+                for r in crop_results]
         result["classification"] = {
             "is_bird": result["is_bird"],
             "confidence": bird_probability,

@@ -197,3 +197,17 @@ Results go to `bench_results/`.
 - [Project overview](../README.md)
 - [Raspberry Pi server and deployment guide](../server/README.md)
 - [Camera firmware guide](../docs/camera-firmware.md)
+
+## Camera exposure by hour
+
+`exposure_by_hour.py` reads capture sidecars and prints, per sensor and local
+hour, the exposure product (AEC lines × gain; higher means a darker scene) and,
+with `--luma`, the mean JPEG brightness on an 80×60 grey copy. Use it to pick the
+firmware's darkness gate (`sensors.<key>.motion_dark_luma`).
+
+```bash
+python3 scripts/exposure_by_hour.py /mnt/bird-backup/birdhub-backup/bird_images/2026/12/01 --luma
+```
+
+`--csv rows.csv` also writes one row per capture; `--tz` changes the time zone
+(default `America/New_York`).

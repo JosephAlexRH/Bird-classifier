@@ -192,6 +192,36 @@ classification plus `classification_error`, which deliberately prevents an SD
 save on the ESP32.
 
 
+## Camera-owned motion uploads
+
+When a camera finds motion itself (`camera.motion_owner: "firmware"` in its
+heartbeat), the hub stops polling it and analyses its uploads the way it analyses
+polled frames:
+
+- **Crops from the camera's boxes.** Each upload's `motion.regions` (normalized
+  boxes from the camera's 80×60 analysis image) become detector or is-bird crops
+  with the usual 20% margin and 160 px minimum, saved as the capture's
+  `.motion.json` with `selection.source: "camera_motion"`. The first box is the
+  main crop and the rest go in as `extra_crops`. An upload without boxes falls
+  back to the static ROI, as before.
+- **Ignore zones.** The hub's per-camera zones (or, for a camera the hub does
+  not know, the zones in the upload) are passed as `exclude_regions`, so boxes
+  centred in them are dropped.
+- **Several crops on the is-bird + localiser stack.** Is-bird runs on every crop;
+  the frame is a bird frame if any crop is (`is_bird_crops` lists them all), and
+  the localiser searches every bird crop before species runs.
+- **Visits.** Uploads are grouped into visits with the same rule as polled frames
+  (`visits.jsonl`, `inference.visit`). Empty-scene samples and manual captures are
+  not part of visits. An idle hub closes visits after the visit gap.
+- **Bounded analysis queue.** Every upload is saved first. When analysis falls
+  behind, the oldest waiting frames are skipped (status `skipped`, reason
+  `analysis_backlog_depth` or `analysis_backlog_lag`): they are kept, counted and
+  grouped into visits, but no model runs on them. `--analysis-queue-depth`
+  (default 60 frames) and `--analysis-max-lag` (default 300 s) set the limits;
+  `0` turns either off. The Fleet tab shows queue depth, lag and skipped frames
+  (`hub.analysis` in `/api/hub/fleet`). After a restart, captures still waiting
+  for analysis are queued again under the same limits.
+
 ## Testing configuration without an SD card
 
 The firmware uses the SD card's `/config.json` when a card is available. Start

@@ -296,3 +296,76 @@ class StaticBoxEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiCropIsBirdTests(unittest.TestCase):
+    """Plan A5: extra motion crops on the is-bird + localiser path."""
+
+    LEFT = {"left": 0, "top": 160, "right": 160, "bottom": 320}     # dark: no bird
+    RIGHT = {"left": 400, "top": 160, "right": 560, "bottom": 320}  # bright patch: the bird
+
+    def build(self, root: Path):
+        from test.test_bird_inference import SELECTED_CROP_CONTRACT
+        bundle = Bundle(root)
+        (root / "threshold.json").unlink()
+        contract = dict(SELECTED_CROP_CONTRACT, input_dtype="float32", input_quantization=[0.0, 0],
+                        output_dtype="float32", output_quantization=[0.0, 0],
+                        bird_probability_threshold=0.5, uint8_output_threshold=None)
+        (root / "inference_contract.json").write_text(json.dumps(contract))
+        image = np.full((480, 640, 3), 20, np.uint8)
+        image[180:300, 420:540] = 240
+        Image.fromarray(image).save(bundle.image, "JPEG", quality=95)
+        base = make_fake()
+
+        class BrightnessFake(base):
+            localised_tensors: list = []
+
+            def get_tensor(self, index):
+                if self.name == "binary.tflite":  # "bird" when the crop is mostly bright
+                    return np.array([[0.95 if float(self.tensor.mean()) > 100 else 0.05]], np.float32)
+                if self.name == "localizer.tflite" and index == 1:
+                    BrightnessFake.localised_tensors.append(self.tensor.copy())
+                return super().get_tensor(index)
+
+        engine = BirdInferenceEngine(bundle.binary, bundle.species, localizer_model=bundle.localizer,
+                                     interpreter_factory=BrightnessFake)
+        return bundle, engine, BrightnessFake
+
+    def infer(self, engine, bundle, **kwargs):
+        return engine.infer(bundle.image, selected_crop=self.LEFT,
+                            crop_source="capture_motion_record.selection.final_bounds_px",
+                            extra_crops=[self.RIGHT], **kwargs)
+
+    def test_bird_in_an_extra_crop_makes_a_bird_frame_and_is_localised_there(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, engine, fake = self.build(Path(temporary))
+            result = self.infer(engine, bundle)
+        self.assertTrue(result["is_bird"])
+        self.assertAlmostEqual(result["bird_probability"], 0.95)
+        crops = result["is_bird_crops"]
+        self.assertEqual([c["is_bird"] for c in crops], [False, True])
+        self.assertEqual(crops[1]["pixel_bounds"], self.RIGHT)
+        self.assertEqual(len(fake.localised_tensors), 1)  # only the bird crop is searched
+        box = result["localizer"]["detections"][0]["box"]
+        centre = ((box["left"] + box["right"]) / 2, (box["top"] + box["bottom"]) / 2)
+        self.assertTrue(400 <= centre[0] < 560 and 160 <= centre[1] < 320, centre)
+        self.assertTrue(result["species"]["localised"])
+
+    def test_no_bird_in_any_crop_skips_the_localiser(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, engine, fake = self.build(Path(temporary))
+            result = engine.infer(bundle.image, selected_crop=self.LEFT,
+                                  crop_source="capture_motion_record.selection.final_bounds_px",
+                                  extra_crops=[self.LEFT])  # duplicate crops collapse
+        self.assertFalse(result["is_bird"])
+        self.assertNotIn("is_bird_crops", result)
+        self.assertEqual(fake.localised_tensors, [])
+
+    def test_localiser_boxes_in_an_ignore_zone_are_dropped(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, engine, _ = self.build(Path(temporary))
+            result = self.infer(engine, bundle, exclude_regions=[(320, 0, 640, 480)])
+        self.assertTrue(result["is_bird"])
+        self.assertEqual(result["localizer"]["detections"], [])
+        self.assertEqual(result["localizer"]["excluded_detections"], 1)
+        self.assertFalse(result["species"]["localised"])

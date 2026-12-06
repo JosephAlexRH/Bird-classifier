@@ -18,6 +18,7 @@
 #include "hub_locator.h"
 #include "image_storage.h"
 #include "upload_buffer.h"
+#include "dark_gate.h"
 
 #include <WiFi.h>
 
@@ -439,6 +440,56 @@ void effectiveMotionRoi(int &x, int &y, int &width, int &height) {
                                y + 1, kMotionHeight);
   width = right - x;
   height = bottom - y;
+}
+
+// Darkness gate (plan A3). On 1 Dec 76% of field frames came after dark, where
+// sensor noise at full gain looks like motion. Once AEC/AGC run out of range the
+// picture itself gets darker, so the mean brightness of the ROI is the signal.
+// It has to stay past the limit for motion_dark_hold_s either way, so a cloud,
+// a shadow or the dark frame after an upload pause does not flip it.
+DarkGate darkGate;
+float roiLuma = -1.0f;
+
+float measureRoiLuma() {
+  int x = 0, y = 0, width = 0, height = 0;
+  effectiveMotionRoi(x, y, width, height);
+  uint32_t sum = 0;
+  for (int row = y; row < y + height; ++row) {
+    const uint8_t *line = currentFrame + row * kMotionWidth;
+    for (int column = x; column < x + width; ++column) sum += line[column];
+  }
+  return static_cast<float>(sum) / static_cast<float>(width * height);
+}
+
+int darkLumaLimit() {
+  const CameraSensorProfile *profile = getCameraSensorProfile(getActiveCameraSensorKey());
+  return profile == nullptr ? 0 : profile->motionDarkLuma;
+}
+
+// Returns true while motion is paused for darkness.
+bool updateDarkGate() {
+  roiLuma = measureRoiLuma();
+  const int limit = darkLumaLimit();
+  switch (darkGate.update(roiLuma, limit, kMotionDarkHysteresis,
+                          static_cast<unsigned long>(cfg.motionDarkHoldS) * 1000UL, millis())) {
+    case DarkGate::Change::BecameDark:
+      logEvent("motion: too dark (brightness %.0f < %d for %d s); motion paused",
+               roiLuma, limit, cfg.motionDarkHoldS);
+      resetMotionReference();
+      break;
+    case DarkGate::Change::BecameLight:
+      logEvent("motion: light back (brightness %.0f > %d for %d s); motion resumes",
+               roiLuma, limit + kMotionDarkHysteresis, cfg.motionDarkHoldS);
+      resetMotionReference();  // the night background is useless in daylight
+      break;
+    case DarkGate::Change::TurnedOff:
+      logEvent("motion: darkness gate off; motion resumes");
+      resetMotionReference();
+      break;
+    case DarkGate::Change::None:
+      break;
+  }
+  return darkGate.dark;
 }
 
 bool analyzeBlocks(float &changedFraction, const uint8_t *excluded) {
@@ -864,6 +915,14 @@ void checkMotion() {
   checkInternalHeap("motion decode");  // DIAGNOSTIC
   noteCaptureSuccess("analysis", analysisStartedMs);
 
+  if (updateDarkGate()) {
+    consecutiveTriggers = 0;
+    lastChangedFraction = 0.0f;
+    lastDecision = "too_dark";
+    clearCameraRuntimeError();
+    return;
+  }
+
   if (!exposureSettled && !updateExposureSettling(exposure)) {
     clearCameraRuntimeError();
     setCameraRuntimeState(CameraRuntimeState::MotionArming);
@@ -1158,6 +1217,12 @@ int getMotionLastRegionCount() {
 }
 
 bool areMotionWorkBuffersReady() { return workBuffersReady; }
+
+bool isMotionDark() { return darkGate.dark; }
+
+float getMotionRoiLuma() { return roiLuma; }
+
+int activeMotionDarkLuma() { return darkLumaLimit(); }
 
 void writeMotionTriggerJson(JsonObject motion, const MotionTriggerInfo &trigger) {
   motion["schema_version"] = 1;

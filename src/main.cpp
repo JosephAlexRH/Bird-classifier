@@ -166,7 +166,7 @@ namespace {
             stackWatermarkLogged = true;
           }
 
-          delayMs = constrain(cfg.motionCheckMs, 100, 60000);
+          delayMs = constrain(isMotionDark() ? cfg.motionDarkCheckMs : cfg.motionCheckMs, 100, 60000);
         }
       }
       vTaskDelay(pdMS_TO_TICKS(delayMs));

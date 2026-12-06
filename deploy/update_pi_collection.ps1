@@ -26,7 +26,8 @@ $DeployScripts = @('enable_pi_collection.sh', 'pi_hotspot.sh', 'birdhub_mode.sh'
 & scp @DeployScripts "${Target}:birdserver/deploy/"
 if ($LASTEXITCODE -ne 0) { throw 'Installer transfer failed; service has not been restarted.' }
 # check_captures.py: power-cut damage scan. backup_pi_usb.py: drive check the USB scripts call.
-& scp (Join-Path $ProjectDir 'scripts/check_captures.py') (Join-Path $ProjectDir 'scripts/backup_pi_usb.py') "${Target}:birdserver/scripts/"
+# exposure_by_hour.py: brightness by hour, to set the cameras' darkness gate.
+& scp (Join-Path $ProjectDir 'scripts/check_captures.py') (Join-Path $ProjectDir 'scripts/backup_pi_usb.py') (Join-Path $ProjectDir 'scripts/exposure_by_hour.py') "${Target}:birdserver/scripts/"
 if ($LASTEXITCODE -ne 0) { throw 'Script transfer failed; service has not been restarted.' }
 Write-Host 'Enabling collection through SSH. Enter your Pi sudo password if requested.'
 & ssh -t $Target "cd ~/birdserver && sudo bash deploy/enable_pi_collection.sh $DeploymentId"

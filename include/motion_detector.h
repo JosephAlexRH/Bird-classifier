@@ -77,4 +77,8 @@ int getMotionLastExcludedBlocks();
 uint32_t getMotionLastTriggerSeq();
 int getMotionLastRegionCount();
 bool areMotionWorkBuffersReady();
+// Darkness gate (plan A3): true while motion is paused because the scene is too dark.
+bool isMotionDark();
+float getMotionRoiLuma();     // mean ROI brightness of the last analysed frame, -1 before one
+int activeMotionDarkLuma();   // the detected sensor's limit; 0 = gate off
 void getMotionRoiPixels(int &x, int &y, int &width, int &height);

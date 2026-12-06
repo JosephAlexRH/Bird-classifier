@@ -3,7 +3,7 @@
   "wifi_password": "YOUR_WIFI_PASSWORD",
   "motion_threshold": 20,
   "motion_sensitivity": 0.05,
-  "motion_check_ms": 200,
+  "motion_check_ms": 250,
   "motion_enabled": false,
   "motion_upload": true,
   "onboard_motion_detection": false,
@@ -12,12 +12,14 @@
     "0x2642": {
       "frame_size": "VGA",
       "jpeg_quality": 12,
-      "xclk_hz": 20000000
+      "xclk_hz": 20000000,
+      "motion_dark_luma": 40
     },
     "0x5640": {
       "frame_size": "VGA",
       "jpeg_quality": 10,
-      "xclk_hz": 20000000
+      "xclk_hz": 20000000,
+      "motion_dark_luma": 30
     }
   },
   "server_host": "birdhub.local",
@@ -29,12 +31,12 @@
   },
   "wait_for_classification": false,
   "burst_count": 3,
-  "burst_interval_ms": 150,
+  "burst_interval_ms": 400,
   "idle_power_down_s": 30,
   "status_led": "boot",
   "keep_reference_after_trigger": true,
   "max_consecutive_triggers": 10,
-  "buffer_uploads_to_sd": false,
+  "buffer_uploads_to_sd": true,
   "motion_roi": {
     "x": 0.0,
     "y": 0.0,
@@ -53,6 +55,8 @@
   "motion_min_valid_blocks": 12,
   "motion_max_changed_fraction": 0.45,
   "motion_max_global_shift": 0.15,
+  "motion_dark_hold_s": 30,
+  "motion_dark_check_ms": 2000,
   "motion_max_regions": 4,
   "motion_region_min_pixels": 3,
   "motion_region_merge_gap": 2,

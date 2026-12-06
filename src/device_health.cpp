@@ -391,6 +391,8 @@ String deviceHealthJson() {
   // "firmware": this camera finds motion and uploads; the hub stops polling it
   // and only takes empty-scene samples (server/empty_sampler.py, plan A4).
   camera["motion_owner"] = motionOwnerName(cfg.motionOwner);
+  camera["motion_dark"] = isMotionDark();
+  camera["motion_roi_luma"] = getMotionRoiLuma();
   // The hub compares these with its per-camera ignore zones and posts its own
   // to /config when they differ (server/exclusion_sync.py).
   JsonArray exclusions = camera["motion_exclusions"].to<JsonArray>();

@@ -470,6 +470,96 @@ def select_motion_crop(
     return record
 
 
+CAMERA_MOTION_SOURCE = "camera_motion"
+
+
+def camera_motion_record(
+    camera_motion: dict[str, Any],
+    static_roi: Any,
+    width: int,
+    height: int,
+    config: MotionConfig = MotionConfig(),
+    exclusions: Any = None,
+    maximum_regions: int = MAXIMUM_REGIONS,
+) -> dict[str, Any]:
+    """Motion record (same schema as :func:`select_motion_crop`) from the boxes a camera
+    found itself and sent as ``motion.regions`` in its upload metadata (plan A1/A5).
+
+    Each normalized box becomes a detector crop with the usual margin and minimum size,
+    largest first as the camera ordered them. Without usable boxes the record falls back
+    to the static ROI, like a Pi motion record without a background. The boxes come from
+    the trigger's analysis frame; later burst frames reuse them (``camera_motion`` says
+    which frame of the burst this is), and the crop margin absorbs a bird's small moves.
+    """
+    roi_bounds = normalized_roi_bounds(static_roi, width, height)
+    excluded = exclusion_bounds(exclusions, width, height)
+    regions: list[dict[str, Any]] = []
+    dropped = invalid = 0
+    for region in camera_motion.get("regions") or []:
+        try:
+            box = {key: region[key] for key in ("x", "y", "width", "height")}
+            blob_bounds = normalized_roi_bounds(box, width, height)
+        except (KeyError, TypeError, ValueError):
+            invalid += 1
+            continue
+        final = final_crop_bounds(blob_bounds, width, height, margin_fraction=config.margin_fraction,
+                                  minimum_size=config.minimum_crop_size)
+        if any(_contained_fraction(blob_bounds, _crop_tuple(r["final_bounds_px"])) >= 0.999 for r in regions):
+            continue
+        if len(regions) >= maximum_regions:
+            dropped += 1
+            continue
+        changed = region.get("changed_pixels")
+        fill = region.get("fill")
+        changed = int(changed) if isinstance(changed, (int, float)) and not isinstance(changed, bool) else 0
+        fill = float(fill) if isinstance(fill, (int, float)) and not isinstance(fill, bool) else 0.0
+        regions.append({
+            "final_bounds_px": _bounds_dict(final),
+            "blob_bounds_px": _bounds_dict(blob_bounds),
+            "changed_pixels": changed,  # in the camera's 80x60 analysis image
+            "component_count": int(region.get("blobs") or 1),
+            "score": round(changed * fill, 1),
+            "normalized": {key: float(box[key]) for key in box},
+        })
+    reason = None if regions else "no_camera_regions"
+    tight = _crop_tuple(regions[0]["blob_bounds_px"]) if regions else None
+    final_bounds = (_crop_tuple(regions[0]["final_bounds_px"]) if regions else
+                    final_crop_bounds(roi_bounds, width, height, margin_fraction=config.margin_fraction,
+                                      minimum_size=config.minimum_crop_size))
+    decision = camera_motion.get("decision") if isinstance(camera_motion.get("decision"), dict) else {}
+    record: dict[str, Any] = {
+        "schema_version": MOTION_SCHEMA_VERSION,
+        "producer": {"name": CAMERA_MOTION_SOURCE, "version": 1, "config_sha256": config.sha256,
+                     "camera_producer": camera_motion.get("producer")},
+        "static_roi": {"source": "capture_sidecar.camera.requested.motion.roi", "normalized": dict(static_roi)},
+        "detection": {"status": "clear_blob" if regions else "fallback", "reason": reason,
+                      "region_count": len(regions), "regions_dropped": dropped, "regions_invalid": invalid,
+                      "camera_decision": decision,
+                      "tight_blob_bounds_px": _bounds_dict(tight) if tight else None},
+        "selection": {
+            "source": CAMERA_MOTION_SOURCE if regions else "static_roi_fallback",
+            "fallback_reason": reason,
+            "coordinate_space": "original_decoded_frame_pixels",
+            "bounds_semantics": "half_open_left_top_right_bottom",
+            "final_bounds_px": _bounds_dict(final_bounds),
+            "margin_total_fraction": config.margin_fraction,
+            "minimum_size_px": config.minimum_crop_size,
+        },
+        "regions": regions,
+        "regions_policy": {"maximum_regions": maximum_regions, "order": "camera_largest_first",
+                           "dropped": dropped},
+        "camera_motion": {key: camera_motion.get(key) for key in (
+            "trigger_id", "trigger_seq", "burst_index", "burst_count", "frame_offset_ms")
+            if camera_motion.get(key) is not None},
+    }
+    if excluded:
+        record["exclusions"] = {"normalized": validate_exclusions(exclusions),
+                                "pixel_bounds": [_bounds_dict(zone) for zone in excluded]}
+    canonical = json.dumps(record["selection"], sort_keys=True, separators=(",", ":")).encode()
+    record["crop_id"] = hashlib.sha256(canonical).hexdigest()
+    return record
+
+
 def motion_crops(motion: dict[str, Any]) -> list[dict[str, int]]:
     """Every detector crop a motion record asks for, primary first, as left/top/right/bottom."""
     keys = ("left", "top", "right", "bottom")

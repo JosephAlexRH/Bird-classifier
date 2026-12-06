@@ -74,6 +74,11 @@ bool loadSensorProfile(JsonVariantConst value, CameraSensorProfile &profile, uin
     Serial.printf("Ignoring invalid sensors.%s.jpeg_quality\n", key);
     return false;
   }
+  if (object.containsKey("motion_dark_luma")) candidate.motionDarkLuma = object["motion_dark_luma"];
+  if (candidate.motionDarkLuma < 0 || candidate.motionDarkLuma > 255) {
+    Serial.printf("Ignoring invalid sensors.%s.motion_dark_luma\n", key);
+    return false;
+  }
   if (object.containsKey("xclk_hz")) candidate.xclkHz = object["xclk_hz"];
   if (candidate.xclkHz < kMinimumCameraXclkHz ||
       candidate.xclkHz > cameraSensorMaximumXclkHz(sensorKey)) {
@@ -88,6 +93,7 @@ void writeSensorProfile(JsonObject object, const CameraSensorProfile &profile) {
   object["frame_size"] = configFramesizeName(profile.framesize);
   object["jpeg_quality"] = profile.jpegQuality;
   object["xclk_hz"] = profile.xclkHz;
+  object["motion_dark_luma"] = profile.motionDarkLuma;
 }
 
 // Copies a config string with stray whitespace removed from both ends.
@@ -227,11 +233,13 @@ Config cfg = {
     "",    // never written to the serial log or returned by the config API
     20,
     0.05f,
-    200,
+    250,   // motion check interval, ms (field setting, plan A3)
     false,
     MotionOwner::Pi,
-    {static_cast<int>(FRAMESIZE_VGA), 12, 20000000},
-    {static_cast<int>(FRAMESIZE_VGA), 10, 20000000},
+    {static_cast<int>(FRAMESIZE_VGA), 12, 20000000, 40},  // OV2640: dark below ROI brightness 40 (no field data yet)
+    // OV5640: 1 Dec field run, median brightness 98 at 15:00, 62 at 16:00 (exposure
+    // already maxed), 4 after dark; 30 pauses motion late in dusk, well above night.
+    {static_cast<int>(FRAMESIZE_VGA), 10, 20000000, 30},
     10,
     static_cast<int>(FRAMESIZE_VGA),
     "192.168.7.219",  // current Pi LAN fallback; birdhub.local is preferred
@@ -240,10 +248,10 @@ Config cfg = {
     0.80f,
     false, // Pi-owned polling does not wait for camera-side classification
     3,     // JPEGs uploaded per motion trigger
-    150,   // pause between burst JPEGs, ms
+    400,   // pause between burst JPEGs, ms: spreads the burst over ~1 s of a visit
     true,  // keep the pre-trigger background so a subject that stays keeps triggering
     10,    // consecutive triggers before the background is relearned anyway
-    false, // legacy firmware-motion SD buffering is an explicit opt-in
+    true,  // keep bursts on SD while the hub is unreachable (camera-owned motion)
     0.0f,  // normalized motion ROI x
     0.0f,  // normalized motion ROI y
     1.0f,  // normalized motion ROI width
@@ -270,6 +278,8 @@ Config cfg = {
     true,  // Wi-Fi modem sleep on (the Arduino default)
     true,  // camera clock off while a burst uploads
     0.15f, // whole-scene brightness shift treated as lighting, not motion
+    30,    // seconds dark (or light) before motion pauses (or resumes)
+    2000,  // check interval while paused for darkness, ms
     "birdhub.local",  // hub name found by mDNS; server_ip above is the fallback
 };
 
@@ -625,6 +635,12 @@ void loadConfig() {
     cfg.motionMaxGlobalShift =
         constrain(document["motion_max_global_shift"].as<float>(), 0.0f, 4.0f);
   }
+  if (document.containsKey("motion_dark_hold_s")) {
+    cfg.motionDarkHoldS = constrain(document["motion_dark_hold_s"].as<int>(), 0, kMaxMotionDarkHoldS);
+  }
+  if (document.containsKey("motion_dark_check_ms")) {
+    cfg.motionDarkCheckMs = constrain(document["motion_dark_check_ms"].as<int>(), 100, 60000);
+  }
   if (document.containsKey("motion_region_min_pixels")) {
     cfg.motionRegionMinPixels = constrain(document["motion_region_min_pixels"].as<int>(), 1,
                                           kMaxMotionRegionMinPixels);
@@ -701,6 +717,8 @@ void loadConfig() {
   Serial.printf("  wifi_power_save:     %s\n", cfg.wifiPowerSave ? "true" : "false");
   Serial.printf("  pause_cam_upload:    %s\n", cfg.pauseCameraDuringUpload ? "true" : "false");
   Serial.printf("  max_global_shift:    %.2f\n", cfg.motionMaxGlobalShift);
+  Serial.printf("  dark luma 2640/5640: %d / %d (hold %d s, check %d ms)\n", cfg.ov2640.motionDarkLuma,
+                cfg.ov5640.motionDarkLuma, cfg.motionDarkHoldS, cfg.motionDarkCheckMs);
 }
 
 void saveConfig() {
@@ -756,6 +774,8 @@ void saveConfig() {
   document["wifi_power_save"] = cfg.wifiPowerSave;
   document["pause_camera_during_upload"] = cfg.pauseCameraDuringUpload;
   document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
+  document["motion_dark_hold_s"] = cfg.motionDarkHoldS;
+  document["motion_dark_check_ms"] = cfg.motionDarkCheckMs;
   document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
   document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
   document["motion_max_regions"] = cfg.motionMaxRegions;

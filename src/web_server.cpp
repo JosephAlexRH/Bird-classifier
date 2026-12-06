@@ -260,10 +260,12 @@ String configJson() {
   ov2640["frame_size"] = configFramesizeName(cfg.ov2640.framesize);
   ov2640["jpeg_quality"] = cfg.ov2640.jpegQuality;
   ov2640["xclk_hz"] = cfg.ov2640.xclkHz;
+  ov2640["motion_dark_luma"] = cfg.ov2640.motionDarkLuma;
   JsonObject ov5640 = sensors["0x5640"].to<JsonObject>();
   ov5640["frame_size"] = configFramesizeName(cfg.ov5640.framesize);
   ov5640["jpeg_quality"] = cfg.ov5640.jpegQuality;
   ov5640["xclk_hz"] = cfg.ov5640.xclkHz;
+  ov5640["motion_dark_luma"] = cfg.ov5640.motionDarkLuma;
   document["active_sensor_key"] = getActiveCameraSensorKey() == 0
                                       ? nullptr
                                       : cameraSensorKeyName(getActiveCameraSensorKey());
@@ -303,6 +305,8 @@ String configJson() {
   document["wifi_power_save"] = cfg.wifiPowerSave;
   document["pause_camera_during_upload"] = cfg.pauseCameraDuringUpload;
   document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
+  document["motion_dark_hold_s"] = cfg.motionDarkHoldS;
+  document["motion_dark_check_ms"] = cfg.motionDarkCheckMs;
   document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
   document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
   document["motion_max_regions"] = cfg.motionMaxRegions;
@@ -360,6 +364,14 @@ bool validSensorProfile(JsonVariantConst value, uint16_t sensorKey, String &erro
     if (value < kMinimumCameraXclkHz || value > cameraSensorMaximumXclkHz(sensorKey)) {
       error = String("sensors.") + cameraSensorKeyName(sensorKey) +
               ".xclk_hz must be within that sensor's supported clock range";
+      return false;
+    }
+  }
+  if (profile.containsKey("motion_dark_luma")) {
+    const int value = profile["motion_dark_luma"] | -1;
+    if (!profile["motion_dark_luma"].is<int>() || value < 0 || value > 255) {
+      error = String("sensors.") + cameraSensorKeyName(sensorKey) +
+              ".motion_dark_luma must be between 0 (off) and 255";
       return false;
     }
   }
@@ -673,6 +685,20 @@ bool validConfig(const JsonDocument &document, String &error) {
       return false;
     }
   }
+  if (document.containsKey("motion_dark_hold_s")) {
+    const int value = document["motion_dark_hold_s"] | -1;
+    if (!document["motion_dark_hold_s"].is<int>() || value < 0 || value > kMaxMotionDarkHoldS) {
+      error = "motion_dark_hold_s must be between 0 and 3600";
+      return false;
+    }
+  }
+  if (document.containsKey("motion_dark_check_ms")) {
+    const int value = document["motion_dark_check_ms"] | -1;
+    if (!document["motion_dark_check_ms"].is<int>() || value < 100 || value > 60000) {
+      error = "motion_dark_check_ms must be between 100 and 60000";
+      return false;
+    }
+  }
   if (document.containsKey("motion_region_min_pixels")) {
     const int value = document["motion_region_min_pixels"] | -1;
     if (!document["motion_region_min_pixels"].is<int>() || value < 1 ||
@@ -759,6 +785,7 @@ void applyConfig(const JsonDocument &document) {
       }
       if (source.containsKey("jpeg_quality")) target->jpegQuality = source["jpeg_quality"];
       if (source.containsKey("xclk_hz")) target->xclkHz = source["xclk_hz"];
+      if (source.containsKey("motion_dark_luma")) target->motionDarkLuma = source["motion_dark_luma"];
     }
   } else {
     if (document.containsKey("jpeg_quality")) {
@@ -852,6 +879,8 @@ void applyConfig(const JsonDocument &document) {
   if (document.containsKey("motion_max_global_shift")) {
     cfg.motionMaxGlobalShift = document["motion_max_global_shift"];
   }
+  if (document.containsKey("motion_dark_hold_s")) cfg.motionDarkHoldS = document["motion_dark_hold_s"];
+  if (document.containsKey("motion_dark_check_ms")) cfg.motionDarkCheckMs = document["motion_dark_check_ms"];
   if (document.containsKey("motion_region_min_pixels")) {
     cfg.motionRegionMinPixels = document["motion_region_min_pixels"];
   }
@@ -1091,6 +1120,9 @@ void handleClient(WiFiClient client) {
     document["motion_last_excluded_blocks"] = getMotionLastExcludedBlocks();
     document["motion_last_trigger_seq"] = getMotionLastTriggerSeq();
     document["motion_last_region_count"] = getMotionLastRegionCount();
+    document["motion_dark"] = isMotionDark();
+    document["motion_roi_luma"] = getMotionRoiLuma();
+    document["motion_dark_luma"] = activeMotionDarkLuma();
     document["motion_upload"] = cfg.motionUpload;
     document["wifi_power_save"] = cfg.wifiPowerSave;
     document["wifi_rssi_dbm"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;

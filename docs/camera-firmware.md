@@ -107,7 +107,7 @@ running clock.
 | `wifi_password` | string | Wi-Fi passphrase (at most 64 bytes); it is write-only in the config API, so keep the populated configuration private and never print or commit it |
 | `motion_threshold` | int | Minimum global-light-normalized block luminance residual (0-255) required before a block counts as changed |
 | `motion_sensitivity` | float | Lower fraction of valid changed blocks required to trigger a motion event |
-| `motion_check_ms` | int | Milliseconds between motion checks |
+| `motion_check_ms` | int | Milliseconds between motion checks (default 250) |
 | `motion_enabled` | bool | Arms the local detector only when `onboard_motion_detection` is `true`; keep it `false` for laptop/Pi-owned detection |
 | `onboard_motion_detection` | bool | `false` (default) gives motion ownership to laptop/Pi workers; `true` selects the ESP32 detector |
 | `motion_owner` | string | Legacy alias: `pi` maps to `onboard_motion_detection: false`, and `firmware` maps to `true` |
@@ -121,6 +121,8 @@ running clock.
 | `motion_max_clipped_fraction` | float | Maximum clipped fraction allowed in both versions of a usable block |
 | `motion_min_valid_blocks` | int | Minimum non-clipped blocks required to make a motion decision |
 | `motion_max_changed_fraction` | float | Upper changed-block fraction; broader changes are treated as lighting/scene changes and refresh the reference without triggering |
+| `motion_dark_hold_s` | int | Seconds the brightness must stay past the darkness limit before motion pauses or resumes (0-3600, default 30) |
+| `motion_dark_check_ms` | int | Check interval while paused for darkness (100-60000, default 2000) |
 | `motion_max_global_shift` | float | Largest whole-scene brightness change (median block ratio, either way) still compared for motion; beyond it the frame becomes the background with decision `global_light_shift` (default 0.15, 0 = off). Large changes aren't uniform after the sensor's tone curve, so normalising them leaves false motion |
 | `motion_upload` | bool | `true` (default): a trigger captures and uploads a burst. `false`: trigger-only mode for shadow runs; triggers are logged (`GET /motion-triggers`, event log) and nothing is captured. The detector then pauses for as long as the burst would have taken, so trigger counts match upload mode |
 | `motion_exclusions` | array | Up to 8 normalized `{x,y,width,height}` ignore zones, the same shape as the hub's per-camera exclusions. Pixels inside them are left out of both the block decision (a block more than half covered is skipped) and the region finder. `motion_min_valid_blocks` is scaled down to the blocks left outside the zones. Posting a list replaces the previous one; `[]` clears them. The camera reports its zones in each heartbeat, and the Pi hub replaces them with its own per-camera ignore zones whenever they differ (`server/exclusion_sync.py`), so set zones in the hub dashboard rather than on the camera |
@@ -131,6 +133,7 @@ running clock.
 | `sensors.<key>.frame_size` | string or int | Capture size from `QQVGA` through the sensor maximum, such as `VGA`; numeric `framesize_t` values remain accepted for migration |
 | `sensors.<key>.jpeg_quality` | int | Sensor-specific JPEG quality (0 = best, 63 = worst) |
 | `sensors.<key>.xclk_hz` | int | Sensor-specific boot clock in Hz: 6-24 MHz for OV2640 and 6-27 MHz for OV5640; changing it requires a restart |
+| `sensors.<key>.motion_dark_luma` | int | Darkness gate: motion pauses while the ROI's mean brightness (0-255) stays below this; see [Darkness gate](#darkness-gate). Default 30 for OV5640 (from the 1 Dec field run) and 40 for OV2640 (not yet measured), 0 = off |
 | `server_host` | string | Name of the receiving server, looked up on the local network (default `birdhub.local`); see the [server guide](../server/README.md) |
 | `server_ip` | string | IP address of the receiving server; fallback when `server_host` cannot be found |
 | `server_port` | int | Port the receiving server listens on |
@@ -138,14 +141,14 @@ running clock.
 | `pipeline.bird_confidence_threshold` | float | Minimum classifier confidence (0-1) required for an SD save |
 | `wait_for_classification` | bool | `true`: wait for the receiver's classification after each upload (needed for SD bird saves). `false`: send `X-ESP32-Classification: deferred`, let the receiver queue inference, and re-arm motion immediately; nothing is saved to SD |
 | `burst_count` | int | JPEGs captured per motion trigger (1-10). The whole burst is captured into PSRAM first and uploaded afterwards, so network speed does not stretch it |
-| `burst_interval_ms` | int | Pause between burst JPEGs in milliseconds (0-5000) |
+| `burst_interval_ms` | int | Pause between burst JPEGs in milliseconds (0-5000, default 400, which spreads a 3-frame burst over about a second of the visit) |
 | `pause_camera_during_upload` | bool | Stop the camera clock while a captured burst uploads (default `true`, ESP32-S3 only). The running clock interferes with Wi-Fi on the Freenove S3 (see below). Only the clock stops, so the sensor keeps its registers and the background reference stays valid. On the OV5640 auto exposure and gain are locked (register 0x3503) for the pause and the first two frames after it, because the frame exposed during the pause is hugely overexposed and otherwise drives auto exposure down; powering the camera down instead made every restart re-trigger on an empty scene. The sensor still comes back ~30% darker for a few seconds, so after the uploads frames are neither compared nor used to update the background (decision `post_pause_settling`) until the median brightness is back within 5% of the background, or 10 s pass and the background is relearned |
 | `wifi_power_save` | bool | Wi-Fi modem sleep (default `true`, the Arduino default). `false` keeps the radio awake: uploads are much faster, current draw is higher. Applies immediately |
 | `status_led` | string | When the board's status light is lit: `boot` (default, first 5 minutes after power-up), `on` (always, including a flicker per capture) or `off`. Freenove ESP32-S3 only; see [Status light](#status-light) |
 | `idle_power_down_s` | int | Seconds with no frame requests before the sensor is powered down (default 30; 0 = never, 0-86400). The first frame after a power-down takes about 2-3 s while the sensor restarts and exposure settles. On the Freenove ESP32-S3 the sensor has no power-down line, so this only stops its clock and DMA |
 | `keep_reference_after_trigger` | bool | `true`: keep the pre-trigger background after a burst, so a subject that stays in view keeps triggering. `false`: relearn the background after every trigger |
 | `max_consecutive_triggers` | int | Back-to-back triggers (1-100) after which the background is relearned anyway, so a permanent scene change cannot trigger forever |
-| `buffer_uploads_to_sd` | bool | Write motion JPEGs that cannot be delivered to `/pending` on the SD card and upload them later, one every 2 s, once the receiver answers again |
+| `buffer_uploads_to_sd` | bool | Write motion JPEGs that cannot be delivered to `/pending` on the SD card and upload them later, one every 2 s, once the receiver answers again (default `true`; with it, motion keeps running while Wi-Fi is down) |
 
 Live streaming over HTTP is available.
 The ESP32 camera driver reports OV2640 as PID `0x26` and version `0x42`; the
@@ -226,6 +229,30 @@ Older firmware without `motion_owner` is treated as camera-owned when it reports
 hub (`POST /api/cameras/<id>/pipeline` with `{"capture_owner": "pi"}`, `"camera"`
 or `"auto"`). `GET /api/hub/settings` lists `capture_owners` with the setting,
 what the camera reports and the result for each camera.
+
+### Darkness gate
+
+At night the sensor runs at full exposure and gain, and its noise looks like
+motion: on 1 Dec 2026, 76% of field frames came after dark. Once AEC/AGC run out
+of range the picture itself gets darker, so the firmware measures the mean
+brightness of the motion ROI (80×60 grey) on every check:
+
+- Below `sensors.<key>.motion_dark_luma` for `motion_dark_hold_s` seconds: motion
+  pauses (decision `too_dark`, serial `motion: too dark ...`) and frames are
+  checked every `motion_dark_check_ms` instead of `motion_check_ms`.
+- Above the limit + 8 for `motion_dark_hold_s` seconds: motion resumes with a new
+  background (`motion: light back ...`).
+
+The hold stops a cloud, a shadow or the dark first frame after an upload pause
+from flipping it. `/status` reports `motion_dark`, `motion_roi_luma` and the active
+`motion_dark_luma`, and the heartbeat carries `camera.motion_dark` and
+`camera.motion_roi_luma`. The limit is per sensor because their tone curves
+differ; `scripts/exposure_by_hour.py <capture folders> --luma` prints brightness
+and exposure by hour from saved captures to pick it. Indoors under lamps the
+OV5640 bench frames sit around 70-110, with exposure already at its maximum. In
+the 1 Dec field run (OV5640, outdoors) the median was 98 at 15:00, 62 at 16:00
+with exposure already maxed, and 4 from 17:00, so the default of 30 pauses motion
+late in dusk while still well above night.
 
 ### Camera clock and Wi-Fi (Freenove ESP32-S3)
 
