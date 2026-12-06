@@ -1260,6 +1260,15 @@ bool suspendCamera(const char *reason) {
 }
 
 bool cameraClockPaused = false;
+int pausedAecControl = -1;  // OV5640 0x3503 before the pause, -1 if not locked
+
+// OV5640 0x3503 bit 0: manual exposure, bit 1: manual gain. Manual keeps the
+// current values, so the frame that integrates light for the whole pause
+// (hugely overexposed) can't drive auto-exposure down; without this the image
+// was still half as bright 10 s after a pause (bench test 4 Dec).
+constexpr int kOv5640AecControlRegister = 0x3503;
+constexpr int kOv5640AecAgcManual = 0x03;
+constexpr int kFramesDroppedAfterPause = 2;
 
 bool pauseCameraClock() {
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -1267,6 +1276,18 @@ bool pauseCameraClock() {
   if (!cameraPowered) {  // powered down while we waited for the lock
     unlockCamera();
     return false;
+  }
+  // Lock exposure and gain first: SCCB needs the sensor clock running.
+  pausedAecControl = -1;
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (sensor != nullptr && getActiveCameraSensorKey() == kOv5640SensorKey) {
+    const int control = sensor->get_reg(sensor, kOv5640AecControlRegister, 0xff);
+    if (control >= 0 && sensor->set_reg(sensor, kOv5640AecControlRegister, 0xff,
+                                        control | kOv5640AecAgcManual) == 0) {
+      pausedAecControl = control;
+    } else {
+      logEvent("camera: could not lock exposure before clock pause");
+    }
   }
   // Route the pin from the LCD_CAM clock to a plain GPIO held low. The sensor
   // stops mid-frame and resumes when the clock returns.
@@ -1284,9 +1305,21 @@ void resumeCameraClock() {
   if (!cameraClockPaused) return;
   esp_rom_gpio_connect_out_signal(kXclkPin, CAM_CLK_IDX, false, false);
   cameraClockPaused = false;
-  // The frame interrupted by the pause is incomplete: let one through and drop it.
-  camera_fb_t *frameBuffer = esp_camera_fb_get();
-  if (frameBuffer != nullptr) esp_camera_fb_return(frameBuffer);
+  // The frame interrupted by the pause is incomplete and overexposed: drop it
+  // (and one more to be safe) while exposure is still locked, then unlock.
+  for (int frame = 0; frame < kFramesDroppedAfterPause; ++frame) {
+    camera_fb_t *frameBuffer = esp_camera_fb_get();
+    if (frameBuffer == nullptr) break;
+    esp_camera_fb_return(frameBuffer);
+  }
+  if (pausedAecControl >= 0) {
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (sensor == nullptr ||
+        sensor->set_reg(sensor, kOv5640AecControlRegister, 0xff, pausedAecControl) != 0) {
+      logEvent("camera: could not restore auto exposure after clock pause");
+    }
+    pausedAecControl = -1;
+  }
   lastCameraUseMs = millis();
   unlockCamera();
 #endif

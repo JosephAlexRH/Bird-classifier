@@ -13,7 +13,11 @@ except ImportError:
     from collection import write_review_record
     from motion_crop import MAXIMUM_REGIONS, validate_exclusions
 
-CAMERA_FIELDS = {"capture_enabled", "exclusions"}
+CAMERA_FIELDS = {"capture_enabled", "exclusions", "capture_owner"}
+# Who finds motion for a camera (plan A4). "auto" (the default, not stored)
+# follows what the camera reports in its heartbeat; "pi" polls it; "camera"
+# takes its own motion uploads and only samples the empty scene.
+CAPTURE_OWNERS = ("auto", "pi", "camera")
 
 
 class HubSettings:
@@ -42,7 +46,9 @@ class HubSettings:
             cameras = loaded.get("per_camera", {})
             if not isinstance(cameras, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
                 or not v or set(v) - CAMERA_FIELDS
-                or ("capture_enabled" in v and type(v["capture_enabled"]) is not bool) for k, v in cameras.items()):
+                or ("capture_enabled" in v and type(v["capture_enabled"]) is not bool)
+                or ("capture_owner" in v and v["capture_owner"] not in CAPTURE_OWNERS[1:])
+                for k, v in cameras.items()):
                 raise ValueError("Invalid per-camera capture settings")
             for entry in cameras.values():
                 if "exclusions" in entry:
@@ -62,12 +68,19 @@ class HubSettings:
         result = self.snapshot()
         if camera_id is not None:
             if set(patch) - CAMERA_FIELDS:
-                raise ValueError("Per-camera settings accept capture_enabled and exclusions.")
+                raise ValueError("Per-camera settings accept capture_enabled, exclusions and capture_owner.")
             if "capture_enabled" in patch and type(patch["capture_enabled"]) is not bool:
                 raise ValueError("Per-camera settings accept capture_enabled: true or false.")
             entry = dict(result["per_camera"].get(camera_id, {}))
             if "capture_enabled" in patch:
                 entry["capture_enabled"] = patch["capture_enabled"]
+            if "capture_owner" in patch:
+                if patch["capture_owner"] not in CAPTURE_OWNERS:
+                    raise ValueError("capture_owner must be auto, pi or camera.")
+                if patch["capture_owner"] == "auto":
+                    entry.pop("capture_owner", None)
+                else:
+                    entry["capture_owner"] = patch["capture_owner"]
             if "exclusions" in patch:
                 zones = validate_exclusions(patch["exclusions"])
                 if zones:
@@ -109,6 +122,9 @@ class HubSettings:
 
     def camera_running(self, camera_id):
         return self.value["capture_enabled"] and self.value["per_camera"].get(camera_id, {}).get("capture_enabled", True)
+
+    def camera_capture_owner(self, camera_id):
+        return self.value["per_camera"].get(camera_id, {}).get("capture_owner", "auto")
 
     def camera_exclusions(self, camera_id):
         return copy.deepcopy(self.value["per_camera"].get(camera_id, {}).get("exclusions", []))

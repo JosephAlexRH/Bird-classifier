@@ -930,6 +930,8 @@ void checkMotion() {
       return;
     }
     postPauseHold = false;  // recovered: compare this frame with the kept background
+    logEvent("motion: brightness back %lu ms after upload pause (ratio %.2f)",
+             millis() - postPauseStartedMs, lastGlobalRatio);
   }
   if (referenceWarmingUp) {
     if (millis() - referenceAcquiredMs < kReferenceWarmupMs) {

@@ -123,7 +123,7 @@ running clock.
 | `motion_max_changed_fraction` | float | Upper changed-block fraction; broader changes are treated as lighting/scene changes and refresh the reference without triggering |
 | `motion_max_global_shift` | float | Largest whole-scene brightness change (median block ratio, either way) still compared for motion; beyond it the frame becomes the background with decision `global_light_shift` (default 0.15, 0 = off). Large changes aren't uniform after the sensor's tone curve, so normalising them leaves false motion |
 | `motion_upload` | bool | `true` (default): a trigger captures and uploads a burst. `false`: trigger-only mode for shadow runs; triggers are logged (`GET /motion-triggers`, event log) and nothing is captured. The detector then pauses for as long as the burst would have taken, so trigger counts match upload mode |
-| `motion_exclusions` | array | Up to 8 normalized `{x,y,width,height}` ignore zones, the same shape as the hub's per-camera exclusions. Pixels inside them are left out of both the block decision (a block more than half covered is skipped) and the region finder. `motion_min_valid_blocks` is scaled down to the blocks left outside the zones. Posting a list replaces the previous one; `[]` clears them |
+| `motion_exclusions` | array | Up to 8 normalized `{x,y,width,height}` ignore zones, the same shape as the hub's per-camera exclusions. Pixels inside them are left out of both the block decision (a block more than half covered is skipped) and the region finder. `motion_min_valid_blocks` is scaled down to the blocks left outside the zones. Posting a list replaces the previous one; `[]` clears them. The camera reports its zones in each heartbeat, and the Pi hub replaces them with its own per-camera ignore zones whenever they differ (`server/exclusion_sync.py`), so set zones in the hub dashboard rather than on the camera |
 | `motion_max_regions` | int | Motion boxes reported per trigger (1-4, default 4), largest first |
 | `motion_region_min_pixels` | int | Smallest reported box, in changed 80x60 analysis pixels (1-100, default 3) |
 | `motion_region_merge_gap` | int | Blobs within this many analysis pixels share one box, while the box stays within 24 analysis pixels (192 px at 640x480) a side (0-10, default 2) |
@@ -139,7 +139,7 @@ running clock.
 | `wait_for_classification` | bool | `true`: wait for the receiver's classification after each upload (needed for SD bird saves). `false`: send `X-ESP32-Classification: deferred`, let the receiver queue inference, and re-arm motion immediately; nothing is saved to SD |
 | `burst_count` | int | JPEGs captured per motion trigger (1-10). The whole burst is captured into PSRAM first and uploaded afterwards, so network speed does not stretch it |
 | `burst_interval_ms` | int | Pause between burst JPEGs in milliseconds (0-5000) |
-| `pause_camera_during_upload` | bool | Stop the camera clock while a captured burst uploads (default `true`, ESP32-S3 only). The running clock interferes with Wi-Fi on the Freenove S3 (see below). Only the clock stops, so the sensor keeps its registers and the background reference stays valid; powering the camera down instead made every restart re-trigger on an empty scene. The sensor still comes back ~30% darker for a few seconds, so after the uploads frames are neither compared nor used to update the background (decision `post_pause_settling`) until the median brightness is back within 5% of the background, or 10 s pass and the background is relearned |
+| `pause_camera_during_upload` | bool | Stop the camera clock while a captured burst uploads (default `true`, ESP32-S3 only). The running clock interferes with Wi-Fi on the Freenove S3 (see below). Only the clock stops, so the sensor keeps its registers and the background reference stays valid. On the OV5640 auto exposure and gain are locked (register 0x3503) for the pause and the first two frames after it, because the frame exposed during the pause is hugely overexposed and otherwise drives auto exposure down; powering the camera down instead made every restart re-trigger on an empty scene. The sensor still comes back ~30% darker for a few seconds, so after the uploads frames are neither compared nor used to update the background (decision `post_pause_settling`) until the median brightness is back within 5% of the background, or 10 s pass and the background is relearned |
 | `wifi_power_save` | bool | Wi-Fi modem sleep (default `true`, the Arduino default). `false` keeps the radio awake: uploads are much faster, current draw is higher. Applies immediately |
 | `status_led` | string | When the board's status light is lit: `boot` (default, first 5 minutes after power-up), `on` (always, including a flicker per capture) or `off`. Freenove ESP32-S3 only; see [Status light](#status-light) |
 | `idle_power_down_s` | int | Seconds with no frame requests before the sensor is powered down (default 30; 0 = never, 0-86400). The first frame after a power-down takes about 2-3 s while the sensor restarts and exposure settles. On the Freenove ESP32-S3 the sensor has no power-down line, so this only stops its clock and DMA |
@@ -208,6 +208,24 @@ compared with it (decision `reference_warmup`), because the OV5640 keeps adjusti
 white balance and tone after its exposure registers settle. The legacy
 `GET /motion` endpoint only consumes the last detected-event flag; use
 `POST /mode` to arm or disarm detection.
+
+### Who captures: camera or hub
+
+Each heartbeat carries `camera.motion_owner` (`firmware` or `pi`). The Pi hub
+uses it to decide how to treat the camera (`server/empty_sampler.py`):
+
+- **Camera-owned** (`firmware`): the hub does not poll the camera for motion. The
+  camera uploads its own bursts, and the hub only takes an empty-scene sample
+  (`GET /capture`, saved with `source: "empty_sample"`) when no upload has
+  arrived for `empty_sample_seconds`. `0` turns the samples off.
+- **Hub-owned** (`pi`, or no heartbeat yet): the hub runs its usual motion
+  poller, which needs `onboard_motion_detection: false` on the camera.
+
+Older firmware without `motion_owner` is treated as camera-owned when it reports
+`motion_enabled: true`. To force one side, set the camera's `capture_owner` in the
+hub (`POST /api/cameras/<id>/pipeline` with `{"capture_owner": "pi"}`, `"camera"`
+or `"auto"`). `GET /api/hub/settings` lists `capture_owners` with the setting,
+what the camera reports and the result for each camera.
 
 ### Camera clock and Wi-Fi (Freenove ESP32-S3)
 

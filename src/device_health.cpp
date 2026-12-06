@@ -388,6 +388,19 @@ String deviceHealthJson() {
   camera["mode"] = cameraOperatingModeName(getCameraOperatingMode());
   camera["state"] = cameraRuntimeStateName(getCameraRuntimeState());
   camera["motion_enabled"] = cfg.motionEnabled;
+  // "firmware": this camera finds motion and uploads; the hub stops polling it
+  // and only takes empty-scene samples (server/empty_sampler.py, plan A4).
+  camera["motion_owner"] = motionOwnerName(cfg.motionOwner);
+  // The hub compares these with its per-camera ignore zones and posts its own
+  // to /config when they differ (server/exclusion_sync.py).
+  JsonArray exclusions = camera["motion_exclusions"].to<JsonArray>();
+  for (int index = 0; index < cfg.motionExclusionCount; ++index) {
+    JsonObject zone = exclusions.add<JsonObject>();
+    zone["x"] = cfg.motionExclusions[index].x;
+    zone["y"] = cfg.motionExclusions[index].y;
+    zone["width"] = cfg.motionExclusions[index].width;
+    zone["height"] = cfg.motionExclusions[index].height;
+  }
   camera["powered"] = isCameraPowered();
   camera["last_decision"] = getMotionLastDecision();
   camera["motion_events"] = getMotionEventCount();

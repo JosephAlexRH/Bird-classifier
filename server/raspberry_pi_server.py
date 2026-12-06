@@ -43,6 +43,8 @@ try:
     from .motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from .roi_control import ROI_CONTROL_JS
     from .fleet_monitor import FleetMonitor, register_fleet_routes
+    from .exclusion_sync import ExclusionSync
+    from .empty_sampler import EmptySceneSampler
     from .hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from .run_log import HubStatusLogger, RunLog
     from .fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
@@ -70,6 +72,8 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
     from motion_crop import MotionConfig, motion_crops, rgb_to_gray, select_motion_crop
     from roi_control import ROI_CONTROL_JS
     from fleet_monitor import FleetMonitor, register_fleet_routes
+    from exclusion_sync import ExclusionSync
+    from empty_sampler import EmptySceneSampler
     from hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from run_log import HubStatusLogger, RunLog
     from fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
@@ -342,6 +346,7 @@ def create_app(
     deployment_id: str = "",
     visit_tracker: Any | None = None,
     static_box_filter: bool = True,
+    camera_config_poster: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> Flask:
     """Create the receiver/classifier app, with optional ESP32 camera controls."""
     app = Flask(__name__)
@@ -429,12 +434,79 @@ def create_app(
     )
     app.config["FLEET_MONITOR"] = fleet
 
+    def post_camera_config(camera: dict[str, Any], payload: dict[str, Any]) -> None:
+        # Background push (ignore-zone sync): wait for the camera's operation
+        # lock like the dashboard proxy, but never block a request thread on it.
+        operation_lock = registry.operation_lock(camera["id"])
+        if operation_lock is None or not operation_lock.acquire(timeout=20):
+            raise RuntimeError("camera busy")
+        try:
+            outgoing = Request(f"{camera['url']}/config", data=json.dumps(payload).encode("utf-8"),
+                               headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(outgoing, timeout=PROXY_TIMEOUT_SECONDS) as upstream:
+                upstream.read(65536)
+        finally:
+            operation_lock.release()
+
+    exclusion_sync = ExclusionSync(
+        hub_settings.camera_exclusions,
+        camera_config_poster or post_camera_config,
+        log=run_log.write,
+    )
+    app.config["EXCLUSION_SYNC"] = exclusion_sync
+
+    # Who finds motion for each camera (plan A4): the hub setting, or with
+    # "auto" what the camera itself reports. Firmware from Dec 2026 reports
+    # camera.motion_owner; older firmware only motion_enabled, which it forces
+    # off unless it owns motion, so true there also means "firmware".
+    reported_owners: dict[str, str] = {}
+
+    def reported_motion_owner(payload: dict[str, Any]) -> str | None:
+        camera_state = payload.get("camera")
+        if not isinstance(camera_state, dict):
+            return None
+        owner = camera_state.get("motion_owner")
+        if owner in ("pi", "firmware"):
+            return owner
+        if camera_state.get("motion_enabled") is True:
+            return "firmware"
+        if camera_state.get("motion_enabled") is False:
+            return "pi"
+        return None
+
+    def effective_capture_owner(camera_id: str) -> str:
+        setting = hub_settings.camera_capture_owner(camera_id)
+        if setting in ("pi", "camera"):
+            return setting
+        return "camera" if reported_owners.get(camera_id) == "firmware" else "pi"
+
+    def capture_owner_summary() -> dict[str, Any]:
+        return {camera["id"]: {"setting": hub_settings.camera_capture_owner(camera["id"]),
+                               "camera_reports": reported_owners.get(camera["id"]),
+                               "effective": effective_capture_owner(camera["id"])}
+                for camera in registry.snapshot()}
+
     def heartbeat_seen(payload: dict[str, Any], remote_addr: str | None) -> None:
         # Cameras announce themselves: new ones are added, moved ones re-addressed,
         # and the per-camera motion workers follow the registry.
-        _, change = sync_registry_from_heartbeat(registry, payload, remote_addr, log=registry_log)
-        if change in {"added", "replaced", "moved", "bound"}:
+        camera, change = sync_registry_from_heartbeat(registry, payload, remote_addr, log=registry_log)
+        owner_changed = False
+        if camera is not None:
+            owner = reported_motion_owner(payload)
+            if owner is not None and reported_owners.get(camera["id"]) != owner:
+                before = effective_capture_owner(camera["id"])
+                reported_owners[camera["id"]] = owner
+                owner_changed = effective_capture_owner(camera["id"]) != before
+                if owner_changed:
+                    run_log.write("capture_owner", camera_registry_id=camera["id"],
+                                  camera_reports=owner, effective=effective_capture_owner(camera["id"]))
+        if change in {"added", "replaced", "moved", "bound"} or owner_changed:
             sync_motion_services()
+        # Firmware that finds motion itself reports its ignore zones; keep them
+        # equal to the hub's (plan A2). Older firmware doesn't report them.
+        reported = payload.get("camera", {}).get("motion_exclusions") if isinstance(payload.get("camera"), dict) else None
+        if camera is not None and camera.get("enabled") and not is_parked(camera):
+            exclusion_sync.observe(camera, reported)
 
     register_fleet_routes(
         app,
@@ -651,8 +723,74 @@ def create_app(
                 inference=inference,
             )
 
-    def start_camera_motion(camera: dict[str, Any]) -> Any:
+    def fetch_camera_frame(camera_url: str) -> tuple[bytes, str | None]:
+        with urlopen(Request(f"{camera_url}/capture"), timeout=PROXY_TIMEOUT_SECONDS) as upstream:
+            content = upstream.read(MAX_JPEG_BYTES + 1)
+            if len(content) > MAX_JPEG_BYTES or not is_jpeg(content):
+                raise ValueError("Camera did not return a complete JPEG.")
+            return content, upstream.headers.get(METADATA_HEADER)
+
+    def empty_sample_saver(camera: dict[str, Any]) -> Callable[[bytes, str | None], dict[str, Any]]:
+        def save(image: bytes, metadata_header: str | None) -> dict[str, Any]:
+            metadata, metadata_error = parse_camera_metadata(metadata_header)
+            device = (metadata or {}).get("device")
+            reported = device.get("camera_id") if isinstance(device, dict) else None
+            expected = camera.get("hardware_camera_id")
+            if expected and reported and reported != expected:
+                raise ValueError(f"Camera identity mismatch: expected {expected}, received {reported}")
+            record = store.save_capture(
+                image,
+                source="empty_sample",
+                camera_metadata=metadata,
+                metadata_error=metadata_error,
+                extra={
+                    "camera_registry_id": camera["id"],
+                    "camera_name": camera["name"],
+                    "deployment_id": deployment_id or None,
+                    "collection_run_id": hub_clock.boot_id if (deployment_id or collection_mode) else None,
+                    "capture_policy": {"capture_owner": "camera", "periodic_background_sample": True,
+                                       "training_label": "unreviewed"},
+                },
+            )
+            destination = store.path_for(record["filename"])
+            count_frame(destination, record, None)
+            pending.put(destination)
+            return record
+        return save
+
+    def start_empty_sampler(camera: dict[str, Any]) -> Any:
         existing_service = motion_services.get(camera["id"])
+        if isinstance(existing_service, EmptySceneSampler):
+            same = (existing_service.camera_url == camera["url"]
+                    and existing_service.expected_camera_id == camera.get("hardware_camera_id")
+                    and existing_service.empty_sample_seconds == hub_settings.value["empty_sample_seconds"])
+            if same and existing_service.running:
+                existing_service.camera_name = camera["name"]
+                return existing_service
+        if existing_service is not None:
+            stop_camera_motion(camera["id"])
+        service = EmptySceneSampler(
+            camera["url"],
+            camera_registry_id=camera["id"],
+            camera_name=camera["name"],
+            expected_camera_id=camera.get("hardware_camera_id"),
+            empty_sample_seconds=float(hub_settings.value["empty_sample_seconds"]),
+            fetch=fetch_camera_frame,
+            save=empty_sample_saver(camera),
+            camera_lock=registry.operation_lock(camera["id"]),
+            reported_owner=lambda camera_id=camera["id"]: reported_owners.get(camera_id),
+        )
+        service.start()
+        motion_services[camera["id"]] = service
+        return service
+
+    def start_camera_motion(camera: dict[str, Any]) -> Any:
+        if effective_capture_owner(camera["id"]) == "camera":
+            return start_empty_sampler(camera)
+        existing_service = motion_services.get(camera["id"])
+        if isinstance(existing_service, EmptySceneSampler):
+            stop_camera_motion(camera["id"])
+            existing_service = None
         if existing_service is not None:
             expected = getattr(existing_service, "expected_camera_id", camera.get("hardware_camera_id"))
             # A heartbeat can re-address a camera; a worker on the old URL must restart.
@@ -818,7 +956,8 @@ def create_app(
         return {"settings": hub_settings.snapshot(), "capabilities": {
             "detector_available": inference_engine is not None,
             "species_available": bool(models.get("species_available", models.get("species") is not None)),
-            "camera_settings_scope": "selected_camera", "hub_settings_scope": "all_cameras"}}
+            "camera_settings_scope": "selected_camera", "hub_settings_scope": "all_cameras"},
+            "capture_owners": capture_owner_summary()}
 
     def apply_hub_settings(proposed, camera_id=None):
         nonlocal collection_mode, motion_poll_seconds
@@ -859,6 +998,12 @@ def create_app(
                         inference_engine.threshold_source = "saved hub settings"
             hub_settings.save(proposed)
             committed = True
+            if camera_id is not None:
+                before = previous["per_camera"].get(camera_id, {}).get("exclusions", [])
+                after = proposed["per_camera"].get(camera_id, {}).get("exclusions", [])
+                camera = registry.get(camera_id)
+                if before != after and camera and camera.get("enabled") and not is_parked(camera):
+                    exclusion_sync.push_now(camera)
             collection_mode = proposed["collection_mode"]
             motion_poll_seconds = proposed["poll_seconds"]
             app.config["COLLECTION_MODE"] = collection_mode
@@ -1109,6 +1254,10 @@ def create_app(
         )
         destination = store.path_for(record["filename"])
         count_frame(destination, record, None)
+        if registered:
+            sampler = motion_services.get(registered["id"])
+            if isinstance(sampler, EmptySceneSampler):
+                sampler.note_upload()
         deferred = request.headers.get(CLASSIFICATION_HEADER, "").strip().lower() == "deferred"
         if deferred:
             with state_lock:
