@@ -43,9 +43,22 @@ to add a box, drag inside a box to select or move it, and drag a selected corner
 to resize it. Shift-drag adds a box that overlaps an existing box. Delete
 removes the selected box.
 
-**Delete Picture + JSON** (or Shift+Delete) immediately deletes the current
-image and its same-stem JSON sidecar without a confirmation dialog, then moves
-to the next image. Use this action carefully.
+**Delete Capture Bundle** (or Shift+Delete) asks once, then deletes the current
+image, its recognised sidecars (`.json`, `.inference.json`, `.motion.json`,
+`.review.json`) and its review row, and moves to the next image.
+
+To delete several at once, mark rows in the list:
+- **Ctrl-click** toggles a row;
+- **Shift-click** marks a range;
+- **Ctrl+A** marks every row the current filters show;
+- **Esc** clears the marks.
+
+Marking doesn't change the image you're editing. **Delete N Marked Captures**
+(or Shift+Delete while rows are marked) asks once and deletes them all. It's
+all-or-nothing: if the review file can't be saved, every file is put back. Only
+rows the list currently shows can stay marked, so a filter change never leaves
+hidden rows queued for deletion. A useful pattern is to filter on `unusable`,
+then Ctrl+A, then Shift+Delete. Use these actions carefully.
 
 ```powershell
 python .\scripts\bbox_viewer.py --help

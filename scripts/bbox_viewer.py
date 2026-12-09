@@ -582,12 +582,17 @@ class ReviewSession:
 
     def remove_record(self, source_id: str) -> bool:
         """Remove one source from the live session and keep navigation valid."""
+        return self.remove_records({source_id}) > 0
+
+    def remove_records(self, source_ids: set[str]) -> int:
+        """Remove several sources from the live session; returns how many were removed."""
 
         remaining = tuple(
-            record for record in self.dataset if record.source_id != source_id
+            record for record in self.dataset if record.source_id not in source_ids
         )
-        if len(remaining) == len(self.dataset):
-            return False
+        removed = len(self.dataset) - len(remaining)
+        if not removed:
+            return 0
         old_position = self.position
         self.dataset = BBoxDataset(
             remaining,
@@ -598,7 +603,41 @@ class ReviewSession:
         self._counts_cache = None
         self.apply_filters()
         self.position = min(old_position, len(self.filtered) - 1)
-        return True
+        return removed
+
+
+def marked_after_click(
+    marked: set[str],
+    filtered_ids: list[str],
+    clicked: int,
+    *,
+    anchor: int | None,
+    current: int | None,
+    ctrl: bool,
+    shift: bool,
+) -> tuple[set[str], int | None]:
+    """Row marks after a click in the list: Ctrl toggles one row, Shift marks the range
+    from the anchor (or the current row), a plain click clears the marks. The current
+    row joins the marks on the first Ctrl/Shift click, as in a file manager."""
+
+    if not 0 <= clicked < len(filtered_ids):
+        return set(marked), anchor
+    if not ctrl and not shift:
+        return set(), None
+    result = set(marked)
+    if not result and current is not None and 0 <= current < len(filtered_ids):
+        result.add(filtered_ids[current])
+    if shift:
+        start = anchor if anchor is not None else (current if current is not None else clicked)
+        low, high = sorted((start, clicked))
+        result.update(filtered_ids[low:high + 1])
+        return result, start
+    source_id = filtered_ids[clicked]
+    if source_id in result:
+        result.discard(source_id)
+    else:
+        result.add(source_id)
+    return result, clicked
 
 
 @dataclass(slots=True)
@@ -678,6 +717,10 @@ class BBoxViewerApp:
         self.loading_label_controls = False
         self.recent_species: list[str] = []
         self.filter_controls: list[tk.Widget] = []
+        # Rows marked for a batch delete (Ctrl/Shift-click, Ctrl+A); source ids.
+        self.marked: set[str] = set()
+        self.mark_anchor: int | None = None
+        self.delete_marked_var = tk.StringVar(value="Delete Marked Captures")
 
         self._build_ui()
         self._bind_events()
@@ -853,6 +896,16 @@ class BBoxViewerApp:
             command=self.delete_picture,
         )
         self.delete_picture_button.pack(fill=tk.X, pady=2)
+        self.delete_marked_button = ttk.Button(
+            right, textvariable=self.delete_marked_var, command=self.delete_marked
+        )
+        self.delete_marked_button.pack(fill=tk.X, pady=2)
+        ttk.Label(
+            right,
+            text="Ctrl-click or Shift-click rows to mark several; Ctrl+A marks every listed row; "
+                 "Esc clears the marks.",
+            justify=tk.LEFT, wraplength=290,
+        ).pack(fill=tk.X, pady=(0, 2))
         self.clear_button = ttk.Button(right, text="Clear Saved Review", command=self.clear_review)
         self.clear_button.pack(fill=tk.X, pady=2)
         ttk.Separator(right).pack(fill=tk.X, pady=8)
@@ -902,8 +955,12 @@ class BBoxViewerApp:
         )
         self.root.bind("<Key-n>", lambda event: self._shortcut(event, self.next_unreviewed))
         self.root.bind("<Delete>", lambda event: self._shortcut(event, self.delete_draft))
+        self.root.bind("<Control-a>", lambda event: self._shortcut(event, self.mark_all_listed))
+        self.root.bind("<Escape>", lambda event: self._shortcut(event, self.clear_marks))
         self.root.bind(
-            "<Shift-Delete>", lambda event: self._shortcut(event, self.delete_picture)
+            "<Shift-Delete>",
+            lambda event: self._shortcut(
+                event, self.delete_marked if self.marked else self.delete_picture)
         )
 
     def _shortcut(self, event: tk.Event[Any], action: Any) -> str | None:
@@ -1054,6 +1111,8 @@ class BBoxViewerApp:
     def _refresh_after_filter(self) -> None:
         if not self.session:
             return
+        # Only rows the list shows can stay marked: a batch delete never reaches hidden rows.
+        self.marked &= {record.source_id for record in self.session.filtered}
         height = max(len(self.session.filtered) * ROW_HEIGHT, 1)
         self.record_canvas.configure(scrollregion=(0, 0, 1, height))
         self._update_counts()
@@ -1107,7 +1166,9 @@ class BBoxViewerApp:
             review = self.session.reviews.get(record.source_id)
             state = review.review_state if review else "unreviewed"
             selected = index == self.session.position
-            fill = "#cce8ff" if selected else ("#e8f5e9" if review else "#f7f7f7")
+            marked = record.source_id in self.marked
+            fill = ("#ffc9c9" if marked and selected else "#ffe3e3" if marked else
+                    "#cce8ff" if selected else ("#e8f5e9" if review else "#f7f7f7"))
             top = index * ROW_HEIGHT
             tags = ("row", f"index:{index}")
             self.record_canvas.create_rectangle(
@@ -1120,16 +1181,31 @@ class BBoxViewerApp:
             count = review.bird_count if review else record.bird_count
             count_text = f"  ({count} bird{'s' if count != 1 else ''})" if count is not None else ""
             camera_text = f"  ·  {record.camera_name}" if record.camera_name else ""
-            label = f"{marker}  {record.source_id}{camera_text}{count_text}"
+            label = f"{'✓ ' if marked else ''}{marker}  {record.source_id}{camera_text}{count_text}"
             self.record_canvas.create_text(
                 7, top + ROW_HEIGHT / 2, text=label, anchor=tk.W,
                 fill="#111111", tags=tags,
             )
 
     def _record_clicked(self, event: tk.Event[Any]) -> str:
-        if not self.session or not self._confirm_discard_draft():
+        if not self.session:
             return "break"
         index = int(self.record_canvas.canvasy(event.y) // ROW_HEIGHT)
+        state = int(getattr(event, "state", 0) or 0)
+        ctrl, shift = bool(state & 0x0004), bool(state & 0x0001)
+        if (ctrl or shift) and 0 <= index < len(self.session.filtered):
+            # Marking rows never changes the image being edited.
+            self.marked, self.mark_anchor = marked_after_click(
+                self.marked, [r.source_id for r in self.session.filtered], index,
+                anchor=self.mark_anchor, current=self.session.position, ctrl=ctrl, shift=shift,
+            )
+            self._marks_changed()
+            return "break"
+        if not self._confirm_discard_draft():
+            return "break"
+        if self.marked:
+            self.marked, self.mark_anchor = set(), None
+            self._marks_changed()
         if 0 <= index < len(self.session.filtered):
             self.session.position = index
             self.load_current()
@@ -1660,6 +1736,13 @@ class BBoxViewerApp:
         self.delete_picture_button.configure(
             state=tk.NORMAL if current and not self.read_only else tk.DISABLED
         )
+        live = self._marked_records()
+        self.delete_marked_var.set(
+            f"Delete {len(live)} Marked Capture{'s' if len(live) != 1 else ''}  [Shift+Del]"
+            if live else "Delete Marked Captures")
+        self.delete_marked_button.configure(
+            state=tk.NORMAL if live and not self.read_only else tk.DISABLED
+        )
         self.show_source_output_check.configure(
             state=tk.NORMAL
             if current and (current.source_boxes or current.motion_bbox is not None or current.inference_status)
@@ -1693,6 +1776,32 @@ class BBoxViewerApp:
         self._update_button_states()
         self._render()
 
+    def _marked_records(self) -> list[ImageRecord]:
+        if not self.session or not self.marked:
+            return []
+        return [record for record in self.session.filtered if record.source_id in self.marked]
+
+    def _marks_changed(self) -> None:
+        if self.session:
+            self.marked &= {record.source_id for record in self.session.filtered}
+        count = len(self.marked)
+        self.status_var.set(f"{count} capture{'s' if count != 1 else ''} marked" if count else "Marks cleared")
+        self._refresh_visible_rows()
+        self._update_button_states()
+
+    def mark_all_listed(self) -> None:
+        """Mark every row the current filters show (Ctrl+A)."""
+        if not self.session or not self.session.filtered:
+            return
+        self.marked = {record.source_id for record in self.session.filtered}
+        self.mark_anchor = None
+        self._marks_changed()
+
+    def clear_marks(self) -> None:
+        if self.marked:
+            self.marked, self.mark_anchor = set(), None
+            self._marks_changed()
+
     def delete_picture(self) -> bool:
         """Confirm and transactionally delete the current recognized capture bundle."""
 
@@ -1710,16 +1819,47 @@ class BBoxViewerApp:
             parent=self.root,
         ):
             return False
+        return self._delete_records([record])
 
-        try:
-            stage_dir = Path(
-                tempfile.mkdtemp(prefix=f".{image_path.stem}.delete-", dir=image_path.parent)
-            )
-        except OSError as error:
-            messagebox.showerror(
-                "Could not stage capture deletion", f"{image_path.parent}\n\n{error}", parent=self.root
-            )
+    def delete_marked(self) -> bool:
+        """Confirm and transactionally delete every marked capture bundle in one go."""
+
+        if self.read_only or not self.session:
             return False
+        records = self._marked_records()
+        if not records:
+            return False
+        if len(records) == 1 and self.session.current and records[0].source_id == self.session.current.source_id:
+            deleted = self.delete_picture()
+            if deleted:
+                self.clear_marks()
+            return deleted
+        shown = "\n".join(f"• {record.source_id}" for record in records[:12])
+        more = f"\n…and {len(records) - 12} more" if len(records) > 12 else ""
+        if not messagebox.askyesno(
+            f"Permanently delete {len(records)} captures?",
+            f"Permanently delete these {len(records)} captures, their sidecars (.json, "
+            f".inference.json, .motion.json, .review.json) and their review rows?\n\n"
+            f"{shown}{more}\n\nThis cannot be undone. Keep the verified deployment archive immutable.",
+            parent=self.root,
+        ):
+            return False
+        if not self._delete_records(records):
+            return False
+        self.marked, self.mark_anchor = set(), None
+        self._update_button_states()
+        return True
+
+    def _delete_records(self, records: list[ImageRecord]) -> bool:
+        """Delete capture bundles all-or-nothing: files are staged first, the review file is
+        saved once, and any failure puts every file and the session back."""
+
+        assert self.session is not None
+        bundles = []
+        for record in records:
+            image_path = self.session.dataset.resolve_image_path(record)
+            bundles.append((record, image_path, recognized_capture_bundle_paths(image_path)))
+        stage_dirs: dict[Path, Path] = {}
         staged: list[tuple[Path, Path]] = []
         previous_dataset = self.session.dataset
         previous_reviews = self.session.reviews.copy()
@@ -1728,17 +1868,23 @@ class BBoxViewerApp:
         previous_counts = (
             self.session._counts_cache.copy() if self.session._counts_cache is not None else None
         )
-        previous_review = self.session.reviews.pop(record.source_id, None)
+        had_review = False
+        for record, _, _ in bundles:
+            had_review = self.session.reviews.pop(record.source_id, None) is not None or had_review
         manifest_saved = False
         try:
-            for path in bundle_paths:
-                staged_path = stage_dir / path.name
-                path.replace(staged_path)
-                staged.append((path, staged_path))
-            self.session.remove_record(record.source_id)
-            if self.ground_truth_path is not None and (
-                previous_review is not None or self.detector_manifest_mode
-            ):
+            for record, image_path, bundle_paths in bundles:
+                parent = image_path.parent
+                if bundle_paths and parent not in stage_dirs:
+                    stage_dirs[parent] = Path(
+                        tempfile.mkdtemp(prefix=f".{image_path.stem}.delete-", dir=parent)
+                    )
+                for path in bundle_paths:
+                    staged_path = stage_dirs[parent] / path.name
+                    path.replace(staged_path)
+                    staged.append((path, staged_path))
+            self.session.remove_records({record.source_id for record, _, _ in bundles})
+            if self.ground_truth_path is not None and (had_review or self.detector_manifest_mode):
                 with review_file_lock(self.ground_truth_path):
                     if file_signature(self.ground_truth_path) != self.ground_truth_signature:
                         raise OSError(
@@ -1760,10 +1906,11 @@ class BBoxViewerApp:
                         staged_path.replace(original)
                 except OSError as restore_error:
                     restore_errors.append(f"Could not restore {original}: {restore_error}")
-            try:
-                stage_dir.rmdir()
-            except OSError:
-                pass
+            for stage_dir in stage_dirs.values():
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
             detail = f"{error}"
             if restore_errors:
                 detail += "\n\n" + "\n".join(restore_errors)
@@ -1777,28 +1924,30 @@ class BBoxViewerApp:
             except OSError as error:
                 self.ground_truth_signature = None
                 signature_error = error
-        cleanup_error: OSError | None = None
-        try:
-            shutil.rmtree(stage_dir)
-        except OSError as error:
-            cleanup_error = error
+        cleanup_errors: list[str] = []
+        for stage_dir in stage_dirs.values():
+            try:
+                shutil.rmtree(stage_dir)
+            except OSError as error:
+                cleanup_errors.append(f"{stage_dir}\n{error}")
         self.draft_dirty = False
         self._refresh_after_filter()
         self.load_current()
-        sidecar_count = max(len(bundle_paths) - (1 if image_path in bundle_paths else 0), 0)
+        sidecar_count = sum(
+            max(len(paths) - (1 if image_path in paths else 0), 0) for _, image_path, paths in bundles
+        )
         sidecar_note = f" and {sidecar_count} sidecar{'s' if sidecar_count != 1 else ''}"
-        self.status_var.set(f"Deleted {image_path.name}{sidecar_note}")
-        if cleanup_error is not None or signature_error is not None:
+        what = bundles[0][1].name if len(bundles) == 1 else f"{len(bundles)} captures"
+        self.status_var.set(f"Deleted {what}{sidecar_note}")
+        if cleanup_errors or signature_error is not None:
             details = []
             if signature_error is not None:
                 details.append(
                     "The manifest was updated, but its new signature could not be read. "
                     f"Reload before saving another review.\n\n{signature_error}"
                 )
-            if cleanup_error is not None:
-                details.append(
-                    f"Temporary files remain in:\n{stage_dir}\n\n{cleanup_error}"
-                )
+            if cleanup_errors:
+                details.append("Temporary files remain in:\n" + "\n\n".join(cleanup_errors))
             messagebox.showerror(
                 "Capture deleted with a follow-up error",
                 "\n\n".join(details),

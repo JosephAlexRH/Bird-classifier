@@ -321,6 +321,38 @@ class CliTests(unittest.TestCase):
             )
 
 
+class RowMarkTests(unittest.TestCase):
+    IDS = ["a", "b", "c", "d", "e"]
+
+    def test_plain_click_clears_marks(self) -> None:
+        self.assertEqual(bbox_viewer.marked_after_click({"a", "b"}, self.IDS, 2, anchor=0, current=0,
+                                                        ctrl=False, shift=False), (set(), None))
+
+    def test_ctrl_click_toggles_and_includes_the_current_row_first(self) -> None:
+        marked, anchor = bbox_viewer.marked_after_click(set(), self.IDS, 3, anchor=None, current=1,
+                                                        ctrl=True, shift=False)
+        self.assertEqual((marked, anchor), ({"b", "d"}, 3))
+        marked, _ = bbox_viewer.marked_after_click(marked, self.IDS, 3, anchor=3, current=1,
+                                                   ctrl=True, shift=False)
+        self.assertEqual(marked, {"b"})
+
+    def test_shift_click_marks_a_range_from_the_anchor(self) -> None:
+        marked, anchor = bbox_viewer.marked_after_click(set(), self.IDS, 3, anchor=None, current=0,
+                                                        ctrl=False, shift=True)
+        self.assertEqual((marked, anchor), ({"a", "b", "c", "d"}, 0))
+        marked, _ = bbox_viewer.marked_after_click({"e"}, self.IDS, 1, anchor=4, current=0,
+                                                   ctrl=False, shift=True)
+        self.assertEqual(marked, {"b", "c", "d", "e"})
+
+    def test_session_removes_several_records(self) -> None:
+        dataset = BBoxDataset(tuple(record(i) for i in range(5)), Path("m.csv"), "test", None)
+        session = bbox_viewer.ReviewSession(dataset, {})
+        session.position = 4
+        self.assertEqual(session.remove_records({"inat:1", "inat:3", "missing"}), 2)
+        self.assertEqual([r.source_id for r in session.dataset], ["inat:0", "inat:2", "inat:4"])
+        self.assertEqual(session.position, 2)
+
+
 class TkWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         try:
@@ -916,6 +948,95 @@ class TkWorkflowTests(unittest.TestCase):
         self.assertTrue(image.with_suffix(".json").exists())
         self.assertEqual(app.session.current.source_id, source.source_id)
         self.assertEqual(app.session.reviews, {source.source_id: review})
+
+    def _three_captures(self):
+        from PIL import Image
+        directory = Path(self.temporary.name)
+        records = []
+        for index in range(3):
+            name = f"capture_{index}"
+            Image.new("RGB", (100, 80)).save(directory / f"{name}.jpg")
+            (directory / f"{name}.json").write_text(f'{{"filename": "{name}.jpg"}}', encoding="utf-8")
+            (directory / f"{name}.inference.json").write_text("{}", encoding="utf-8")
+            records.append(ImageRecord(f"capture:{index}", "capture", str(index), f"{name}.jpg",
+                                       width=100, height=80))
+        return directory, records
+
+    def test_delete_marked_removes_every_marked_bundle_with_one_confirmation(self) -> None:
+        from unittest import mock
+        from bbox_data import load_ground_truth, save_ground_truth
+
+        directory, records = self._three_captures()
+        reviews = {r.source_id: GroundTruthRecord.from_image_record(r, "no_bird") for r in records}
+        output = directory / "reviews.csv"
+        save_ground_truth(output, list(reviews.values()))
+        app = bbox_viewer.BBoxViewerApp(self.root, ground_truth_path=output)
+        app.ground_truth_path = output
+        app.ground_truth_signature = bbox_viewer.file_signature(output)
+        app.session = bbox_viewer.ReviewSession(
+            BBoxDataset(tuple(records), directory / "manifest.csv", "test", directory), dict(reviews))
+        app.load_current()
+        app.marked = {"capture:0", "capture:2"}
+
+        with mock.patch("bbox_viewer.messagebox.askyesno", return_value=True) as confirmation:
+            self.assertTrue(app.delete_marked())
+
+        confirmation.assert_called_once()
+        self.assertIn("2 captures", confirmation.call_args.args[0])
+        for index, kept in ((0, False), (1, True), (2, False)):
+            self.assertEqual((directory / f"capture_{index}.jpg").exists(), kept)
+            self.assertEqual((directory / f"capture_{index}.json").exists(), kept)
+            self.assertEqual((directory / f"capture_{index}.inference.json").exists(), kept)
+        self.assertEqual([r.source_id for r in app.session.dataset], ["capture:1"])
+        self.assertEqual(set(load_ground_truth(output)), {"capture:1"})
+        self.assertEqual(app.marked, set())
+        self.assertEqual([p.name for p in directory.iterdir() if ".delete-" in p.name], [])  # staging cleaned up
+
+    def test_delete_marked_cancel_and_rollback_leave_everything(self) -> None:
+        from unittest import mock
+        from bbox_data import save_ground_truth
+
+        directory, records = self._three_captures()
+        reviews = {r.source_id: GroundTruthRecord.from_image_record(r, "no_bird") for r in records}
+        output = directory / "reviews.csv"
+        save_ground_truth(output, list(reviews.values()))
+        app = bbox_viewer.BBoxViewerApp(self.root, ground_truth_path=output)
+        app.ground_truth_path = output
+        app.ground_truth_signature = bbox_viewer.file_signature(output)
+        app.session = bbox_viewer.ReviewSession(
+            BBoxDataset(tuple(records), directory / "manifest.csv", "test", directory), dict(reviews))
+        app.load_current()
+        app.mark_all_listed()
+        self.assertEqual(len(app.marked), 3)
+
+        with mock.patch("bbox_viewer.messagebox.askyesno", return_value=False):
+            self.assertFalse(app.delete_marked())
+        self.assertEqual(len(app.session.dataset), 3)
+        self.assertEqual(len(app.marked), 3)
+
+        output.write_text("changed externally", encoding="utf-8")
+        with mock.patch("bbox_viewer.messagebox.askyesno", return_value=True), \
+                mock.patch("bbox_viewer.messagebox.showerror") as error:
+            self.assertFalse(app.delete_marked())
+        error.assert_called_once()
+        for index in range(3):
+            self.assertTrue((directory / f"capture_{index}.jpg").exists())
+            self.assertTrue((directory / f"capture_{index}.json").exists())
+        self.assertEqual(len(app.session.dataset), 3)
+        self.assertEqual(app.session.reviews, reviews)
+
+    def test_marks_follow_the_filter(self) -> None:
+        directory, records = self._three_captures()
+        app = bbox_viewer.BBoxViewerApp(self.root)
+        app.session = bbox_viewer.ReviewSession(
+            BBoxDataset(tuple(records), directory / "manifest.csv", "test", directory), {})
+        app.load_current()
+        app.mark_all_listed()
+        app.session.apply_filters(query="capture:1")
+        app._refresh_after_filter()
+        self.assertEqual(app.marked, {"capture:1"})
+        app.clear_marks()
+        self.assertEqual(app.marked, set())
 
     def test_review_file_lock_rejects_a_concurrent_writer(self) -> None:
         if bbox_viewer.os.name != "nt":
