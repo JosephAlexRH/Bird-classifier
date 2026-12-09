@@ -42,6 +42,7 @@ class EmptySceneSampler:
         check_seconds: float = CHECK_SECONDS,
         reported_owner: Callable[[], str | None] = lambda: None,
         reported_armed: Callable[[], bool | None] = lambda: None,
+        is_dark: Callable[[], bool] = lambda: False,
     ) -> None:
         self.camera_url = camera_url
         self.camera_registry_id = camera_registry_id
@@ -55,6 +56,7 @@ class EmptySceneSampler:
         self._check_seconds = check_seconds
         self._reported_owner = reported_owner
         self._reported_armed = reported_armed
+        self._is_dark = is_dark
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
@@ -92,8 +94,8 @@ class EmptySceneSampler:
 
     # ------------------------------------------------------------- sampling
     def sample_due(self) -> bool:
-        if self.empty_sample_seconds <= 0:
-            return False
+        if self.empty_sample_seconds <= 0 or self._is_dark():
+            return False  # no black night samples: the camera reports its darkness gate on
         with self._state_lock:
             reference = max(t for t in (self.started_at, self.last_upload_at, self.last_sample_at)
                             if t is not None)
@@ -143,6 +145,7 @@ class EmptySceneSampler:
                 "capture_owner": "camera",
                 "camera_reported_owner": self._reported_owner(),
                 "camera_motion_armed": armed,
+                "dark": bool(self._is_dark()),
                 "polling": False,
                 "empty_sample_seconds": self.empty_sample_seconds,
                 "uploads_seen": self.uploads_seen,

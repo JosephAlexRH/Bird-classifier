@@ -48,6 +48,7 @@ try:
     from .fleet_monitor import FleetMonitor, register_fleet_routes
     from .exclusion_sync import ExclusionSync
     from .empty_sampler import EmptySceneSampler
+    from .trigger_collector import TriggerCollector, fetch_motion_triggers
     from .hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from .run_log import HubStatusLogger, RunLog
     from .fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
@@ -80,6 +81,7 @@ except ImportError:  # Direct execution: python server/raspberry_pi_server.py
     from fleet_monitor import FleetMonitor, register_fleet_routes
     from exclusion_sync import ExclusionSync
     from empty_sampler import EmptySceneSampler
+    from trigger_collector import TriggerCollector, fetch_motion_triggers
     from hub_clock import HubClock, step_system_clock, system_rtc_set_clock
     from run_log import HubStatusLogger, RunLog
     from fleet_stats import KEEP_SECONDS as FLEET_KEEP_SECONDS, FleetStats, visit_totals
@@ -360,6 +362,8 @@ def create_app(
     camera_config_poster: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     analysis_queue_depth: int = 60,
     analysis_max_lag_seconds: float = 300.0,
+    trigger_fetcher: Callable[[str, int], dict[str, Any]] = fetch_motion_triggers,
+    trigger_poll_seconds: float = 30.0,
 ) -> Flask:
     """Create the receiver/classifier app, with optional ESP32 camera controls."""
     app = Flask(__name__)
@@ -477,12 +481,17 @@ def create_app(
     reported_owners: dict[str, str] = {}
     # Whether a camera-owned camera has its motion detection armed (heartbeat camera.motion_enabled).
     reported_armed: dict[str, bool] = {}
+    # The camera's own darkness gate (heartbeat camera.motion_dark), for empty samples.
+    reported_dark: dict[str, bool] = {}
 
     def reported_motion_owner(payload: dict[str, Any]) -> str | None:
         camera_state = payload.get("camera")
         if not isinstance(camera_state, dict):
             return None
         owner = camera_state.get("motion_owner")
+        if owner == "firmware" and camera_state.get("motion_upload") is False:
+            # Trigger-only shadow run (Part B): the camera logs triggers, the Pi keeps polling.
+            return "shadow"
         if owner in ("pi", "firmware"):
             return owner
         if camera_state.get("motion_enabled") is True:
@@ -503,6 +512,17 @@ def create_app(
                                "effective": effective_capture_owner(camera["id"])}
                 for camera in registry.snapshot()}
 
+    def trigger_cameras() -> list[dict[str, Any]]:
+        # Cameras whose own detector is on: camera-owned and shadow runs.
+        return [camera for camera in registry.snapshot()
+                if camera["enabled"] and not is_parked(camera)
+                and reported_owners.get(camera["id"]) in ("firmware", "shadow")]
+
+    trigger_collector = TriggerCollector(store.root / "motion_triggers.jsonl", trigger_cameras,
+                                         fetch=trigger_fetcher, lock_for=registry.operation_lock,
+                                         interval=trigger_poll_seconds, journal=run_log.write)
+    app.config["TRIGGER_COLLECTOR"] = trigger_collector
+
     def heartbeat_seen(payload: dict[str, Any], remote_addr: str | None) -> None:
         # Cameras announce themselves: new ones are added, moved ones re-addressed,
         # and the per-camera motion workers follow the registry.
@@ -510,6 +530,7 @@ def create_app(
         owner_changed = False
         if camera is not None:
             camera_state = payload.get("camera") if isinstance(payload.get("camera"), dict) else {}
+            reported_dark[camera["id"]] = camera_state.get("motion_dark") is True
             armed = camera_state.get("motion_enabled")
             if camera_state.get("motion_owner") == "firmware" and isinstance(armed, bool):
                 if reported_armed.get(camera["id"]) != armed:
@@ -876,6 +897,7 @@ def create_app(
             camera_lock=registry.operation_lock(camera["id"]),
             reported_owner=lambda camera_id=camera["id"]: reported_owners.get(camera_id),
             reported_armed=lambda camera_id=camera["id"]: reported_armed.get(camera_id),
+            is_dark=lambda camera_id=camera["id"]: reported_dark.get(camera_id, False),
         )
         service.start()
         motion_services[camera["id"]] = service
@@ -930,6 +952,8 @@ def create_app(
             motion_triggered=hub_settings.value['motion_triggered'],
             empty_sample_seconds=hub_settings.value['empty_sample_seconds'],
             **({"species_shadow": True} if hub_settings.value["species_shadow"] else {}),
+            **({"skip_dark_below": hub_settings.value["skip_dark_below"]}
+               if hub_settings.value["skip_dark_below"] else {}),
             **({"visit_tracker": visit_tracker} if visit_tracker is not None else {}),
             **({"static_box_filter": False} if not static_box_filter else {}),
         )
@@ -967,6 +991,7 @@ def create_app(
 
     def cleanup() -> None:
         app.config["SHUTTING_DOWN"] = True
+        trigger_collector.stop()
         for camera_id in list(motion_services):
             stop_camera_motion(camera_id)
         if visit_tracker is not None:
@@ -980,6 +1005,7 @@ def create_app(
         raise ValueError("Pi motion polling requires both camera_url and inference_engine.")
     if motion_management_enabled:
         sync_motion_services()
+        trigger_collector.start()
     app.config["CLEANUP"] = cleanup
 
     # A process restart must not strand accepted captures whose in-memory queue was lost.
@@ -1787,12 +1813,15 @@ def create_app(
         hardware_to_camera = {s.get("camera_id"): camera_id for camera_id, s in services.items() if s.get("camera_id")}
         hardware_to_camera.update({c["hardware_camera_id"]: c["id"] for c in cameras if c.get("hardware_camera_id")})
         totals = fleet_stats.totals(since)
+        trigger_counts = trigger_collector.counts_since(since)
         visits = visit_totals(closed_visits().values(), since, lambda hardware: hardware_to_camera.get(hardware, hardware))
         settings = hub_settings.snapshot()
 
         def capture_state(camera: dict[str, Any], service: dict[str, Any]) -> str:
             if camera.get("streaming"):
                 return "framing"
+            if service.get("dark") and service.get("running") and not service.get("last_error"):
+                return "dark"
             if service.get("waiting_for_camera"):
                 return "waiting"
             if service.get("last_capture_error") or service.get("last_analysis_error") or service.get("last_error"):
@@ -1829,6 +1858,8 @@ def create_app(
                 "top_species": [{"label": label, "frames": n} for label, n in counts.get("labels", [])],
                 "mean_processing_ms": counts.get("mean_processing_ms"),
                 "visits": visit.get("visits", 0),
+                "camera_triggers": trigger_counts.get(camera_id),
+                "capture_owner": reported_owners.get(camera_id),
                 "visits_auto": visit.get("auto", 0),
                 "visits_review": visit.get("review", 0),
                 "failures_since_start": service.get("failures", 0),

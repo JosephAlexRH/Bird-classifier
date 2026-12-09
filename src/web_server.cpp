@@ -89,11 +89,22 @@ bool writeAll(WiFiClient &client, const uint8_t *data, size_t length) {
   return written == length;
 }
 
-void restoreSelectedCameraMode() {
+// keepMotionReference: a single capture (a preview, a Pi poll, an empty-scene sample)
+// leaves the motion background alone. If it switched the sensor to another frame size,
+// the motion task notices on its next check and lets exposure settle again before
+// comparing. Resetting here relearned the background on every Pi poll: with polls every
+// 2 s the detector never left its 3 s warm-up and missed nearly every bird in the first
+// shadow run (7 Dec 2026). Streaming still relearns, since the scene may have moved on.
+void restoreSelectedCameraMode(bool keepMotionReference = false) {
   const bool hasError = getCameraRuntimeError().length() > 0;
   if (getCameraOperatingMode() == CameraOperatingMode::Motion) {
-    setCameraRuntimeState(CameraRuntimeState::MotionArming);
-    resetMotionReference();
+    if (keepMotionReference) {
+      setCameraRuntimeState(isReferenceFrameReady() ? CameraRuntimeState::MotionArmed
+                                                    : CameraRuntimeState::MotionArming);
+    } else {
+      setCameraRuntimeState(CameraRuntimeState::MotionArming);
+      resetMotionReference();
+    }
     if (hasError) setCameraRuntimeState(CameraRuntimeState::Error);
   } else {
     setCameraRuntimeState(hasError ? CameraRuntimeState::Error : CameraRuntimeState::Idle);
@@ -106,7 +117,7 @@ void sendCapturedJpeg(WiFiClient &client, const char *source, const char *failur
   if (!captureJpeg(capture, true)) {
     setCameraRuntimeError(String(failureLabel) + " JPEG capture failed");
     sendJson(client, 500, "Internal Server Error", "{\"error\":\"JPEG capture failed\"}");
-    restoreSelectedCameraMode();
+    restoreSelectedCameraMode(true);
     return;
   }
 
@@ -126,7 +137,7 @@ void sendCapturedJpeg(WiFiClient &client, const char *source, const char *failur
   } else {
     setCameraRuntimeError(String(failureLabel) + " JPEG response was interrupted");
   }
-  restoreSelectedCameraMode();
+  restoreSelectedCameraMode(true);
 }
 
 void streamJpegs(WiFiClient &client) {

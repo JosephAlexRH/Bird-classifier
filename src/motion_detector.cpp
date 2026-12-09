@@ -1308,6 +1308,8 @@ String buildMotionTriggerLogJson(uint32_t since) {
     document["now_unix_ms"] = nullptr;
   }
   document["motion_upload"] = cfg.motionUpload;
+  document["motion_dark"] = isMotionDark();
+  document["motion_roi_luma"] = getMotionRoiLuma();
   document["last_trigger_seq"] = lastTriggerSeq;
   document["events_dropped"] = triggerEventsDropped;
   document["coalesce_ms"] = kTriggerCoalesceMs;

@@ -222,6 +222,42 @@ polled frames:
   (`hub.analysis` in `/api/hub/fleet`). After a restart, captures still waiting
   for analysis are queued again under the same limits.
 
+## Shadow runs: checking the cameras' own detector (plan Part B)
+
+Before the cameras take over capture, run them in **trigger-only mode** for a day
+or two while the Pi keeps polling. On each camera:
+
+```powershell
+Invoke-RestMethod -Method Post http://<camera-ip>/config -ContentType 'application/json' -Body '{"onboard_motion_detection":true,"motion_enabled":true,"motion_upload":false}'
+```
+
+The hub sees `motion_upload: false` in the heartbeat and keeps polling (with the
+capture owner on `auto`). Every 30 s it fetches the camera's trigger log into
+`motion_triggers.jsonl` in the captures folder: one line per trigger event, plus
+a status line with the camera's darkness gate and brightness. The Fleet tab shows
+"N camera triggers · shadow" under each camera's frame count.
+
+Then score the run on the Pi:
+
+```bash
+python3 ~/birdserver/server/shadow_report.py /mnt/bird-backup/birdhub-backup/bird_images --days 2
+```
+
+It prints:
+- visit recall: the share of Pi bird visits with a camera trigger within ±5 s
+  (target ≥ 95%);
+- empty triggers per daylight hour, using the darkness gate's samples for the
+  daylight time (target under about 30);
+- latency;
+- a per-hour table with dusk and dawn hours marked;
+- the visits the camera missed, to look at first.
+
+`--json report.json` writes everything, and `--gap`, `--window` and
+`--empty-window` change the matching rules. Bird visits come only from the Pi's
+own polled frames that its models called birds, so a bird the Pi missed doesn't
+count against the camera. Tune `motion_threshold`, `motion_sensitivity` and the
+ignore zones per scene from the report, then set `motion_upload` back to `true`.
+
 ## Testing configuration without an SD card
 
 The firmware uses the SD card's `/config.json` when a card is available. Start
@@ -831,6 +867,17 @@ labelled from them. Visits stay "needs review" with reason `species_shadow` and
 keep the decision the contract would have made under `result.shadow`, so a field
 run can be scored against human review before automatic labels are switched on.
 Untick **Species in shadow mode** to let visits auto-label.
+
+**Dark frames are not saved.** The hub measures each polled frame's brightness
+inside the camera's analysis area. Once it has stayed below the **Skip frames
+darker than** setting (`skip_dark_below`, default 20, 0 = save everything) for a
+minute, the camera's Fleet row shows "Dark: not saving", and the hub checks only
+every 30 s until it has been brighter for a minute. The run log records
+`camera_dark` and `camera_light`. Empty-scene samples also stop while a camera
+reports its own darkness gate on. On 7 Dec 2026 night frames filled the drive at
+the daytime rate (~230 MB/h). `scripts/prune_dark_frames.py` clears dark frames
+saved before this: dry run by default, `--apply` to delete. It leaves camera
+uploads and reviewed frames alone.
 
 Camera acquisition runs independently from detector
 inference at `--motion-poll-seconds` (two seconds is a starting point, not a

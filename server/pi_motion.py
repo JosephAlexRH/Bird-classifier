@@ -29,6 +29,7 @@ try:
     from .collection import export_bird_crops
     from .scene_background import SceneBackground
     from .visits import CaptureRef, VisitTracker, mark_species_mode
+    from .dark_frames import DARK_POLL_SECONDS, DarkGate, roi_luma
     from .motion_crop import (
         MotionConfig,
         RunningMedianBackground,
@@ -57,6 +58,7 @@ except ImportError:  # Direct execution support.
     from collection import export_bird_crops
     from scene_background import SceneBackground
     from visits import CaptureRef, VisitTracker, mark_species_mode
+    from dark_frames import DARK_POLL_SECONDS, DarkGate, roi_luma
     from motion_crop import (
         MotionConfig,
         RunningMedianBackground,
@@ -107,6 +109,17 @@ class StorageLowError(OSError):
     """Collection paused because the capture drive is nearly full."""
 
 
+
+POLL_OWNER_ERROR = ("ESP32 motion_owner must be pi while Pi motion polling is active "
+                    "(or firmware with motion_upload false, for a trigger-only shadow run)")
+
+
+def pollable_motion_owner(requested_motion: dict) -> bool:
+    """The Pi may poll a camera it owns, or one whose own detector only logs triggers
+    (Part B shadow runs: motion_owner firmware, motion_upload false)."""
+    owner = requested_motion.get("owner")
+    return owner == "pi" or (owner == "firmware" and requested_motion.get("upload") is False)
+
 class MotionService:
     """Single-camera Pi-owned motion service, structured around stable camera identity."""
 
@@ -137,6 +150,7 @@ class MotionService:
         motion_triggered: bool = False,
         empty_sample_seconds: float = 0,
         species_shadow: bool = False,
+        skip_dark_below: float = 0,
         visit_tracker: "VisitTracker | None" = None,
         static_box_filter: bool = True,
         empty_reference_seconds: float = DEFAULT_REFERENCE_INTERVAL_SECONDS,
@@ -176,6 +190,11 @@ class MotionService:
         self.motion_triggered = motion_triggered
         self.empty_sample_seconds = empty_sample_seconds
         self.species_shadow = species_shadow
+        # Stop saving (and analysing) polled frames while the scene is dark; 0 = off.
+        self.skip_dark_below = float(skip_dark_below)
+        self._dark_gate = DarkGate()
+        self.last_luma: float | None = None
+        self.frames_dark_skipped = 0
         self.last_empty_sample_at = None
         self._process_lock = threading.Lock()
         self.background: RunningMedianBackground | None = None
@@ -301,8 +320,15 @@ class MotionService:
             )
         static_roi = _static_roi(metadata)
         requested = ((metadata.get("camera") or {}).get("requested") or {}).get("motion") or {}
-        if requested.get("owner") != "pi":
-            raise ValueError("ESP32 motion_owner must be pi while Pi motion polling is active")
+        if not pollable_motion_owner(requested):
+            raise ValueError(POLL_OWNER_ERROR)
+        if captured is None and self._frame_is_dark(image, metadata):
+            result = {"camera_id": camera_id, "persisted": False, "dark": True, "luma": self.last_luma}
+            with self._state_lock:
+                self.frames_polled += 1
+                self.last_result = result
+                self.last_error = None
+            return result
 
         if self.background is None or camera_id != self.camera_id or boot_id != self.boot_id:
             key = hashlib.sha256((self.camera_registry_id or camera_id).encode()).hexdigest()[:24]
@@ -566,8 +592,10 @@ class MotionService:
         if self.expected_camera_id is not None and camera_id != self.expected_camera_id:
             raise ValueError("Camera identity mismatch during collection capture")
         motion = ((metadata.get("camera") or {}).get("requested") or {}).get("motion") or {}
-        if motion.get("owner") != "pi":
-            raise ValueError("ESP32 motion_owner must be pi during collection")
+        if not pollable_motion_owner(motion):
+            raise ValueError(POLL_OWNER_ERROR)
+        if self._frame_is_dark(image, metadata):
+            return
         record = self.store.save_capture(image, source="pi_motion_poll", camera_metadata=metadata,
             metadata_error=metadata_error, extra={"camera_id": camera_id,
             "camera_registry_id": self.camera_registry_id, "camera_name": self.camera_name,
@@ -594,6 +622,26 @@ class MotionService:
             self.last_capture_at = record["received_at"]
             self.last_capture_error = None
 
+    def _frame_is_dark(self, image: bytes, metadata: dict[str, Any]) -> bool:
+        """Darkness check before a polled frame is saved (server/dark_frames.py)."""
+        if self.skip_dark_below <= 0:
+            return False
+        try:
+            luma = roi_luma(image, _static_roi(metadata))
+        except Exception:  # noqa: BLE001 - an undecodable frame is saved and analysed as before
+            return False
+        with self._state_lock:
+            self.last_luma = round(luma, 1)
+            change = self._dark_gate.update(luma, self.skip_dark_below, self.monotonic())
+            if self._dark_gate.dark:
+                self.frames_dark_skipped += 1
+        if change == "dark":
+            self._log("camera_dark", luma=round(luma, 1), limit=self.skip_dark_below,
+                      note="not saving frames until the scene is light again")
+        elif change == "light":
+            self._log("camera_light", luma=round(luma, 1), limit=self.skip_dark_below)
+        return self._dark_gate.dark
+
     def _skip_captured(self, captured: tuple, reason: str) -> None:
         record = captured[2]
         path = self.store.path_for(record["filename"])
@@ -609,7 +657,7 @@ class MotionService:
             started = self.monotonic()
             try:
                 self._collection_capture_once()
-                backoff = self.poll_seconds
+                backoff = DARK_POLL_SECONDS if self._dark_gate.dark else self.poll_seconds
                 self._capture_succeeded()
             except Exception as error:
                 self._capture_failed(error)
@@ -718,6 +766,7 @@ class MotionService:
                 'exclusion_zones': len(self.exclusions),
                 "species_enabled": getattr(self.engine, "species", None) is not None,
                 "species_shadow": self.species_shadow,
+                "skip_dark_below": self.skip_dark_below,
                 "poll_seconds": self.poll_seconds}
 
     def describe(self) -> dict[str, Any]:
@@ -745,6 +794,9 @@ class MotionService:
                 "last_capture_error": self.last_capture_error,
                 "last_analysis_error": self.last_analysis_error,
                 "frames_persisted": self.frames_persisted,
+                "dark": self._dark_gate.dark,
+                "last_luma": self.last_luma,
+                "frames_dark_skipped": self.frames_dark_skipped,
                 "failures": self.failures,
                 "last_error": self.last_error,
                 "collection_mode": self.collection_mode,

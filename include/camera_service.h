@@ -104,6 +104,7 @@ struct CameraMetadataSnapshot {
   int requestedFramesize;
   int requestedJpegQuality;
   bool requestedMotionEnabled;
+  bool requestedMotionUpload;  // false: trigger-only (shadow) mode
   MotionOwner requestedMotionOwner;
   int requestedMotionThreshold;
   float requestedMotionSensitivity;

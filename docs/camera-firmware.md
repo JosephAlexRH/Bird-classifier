@@ -235,6 +235,30 @@ hub (`POST /api/cameras/<id>/pipeline` with `{"capture_owner": "pi"}`, `"camera"
 or `"auto"`). `GET /api/hub/settings` lists `capture_owners` with the setting,
 what the camera reports and the result for each camera.
 
+### Shadow runs (trigger-only beside Pi polling)
+
+To measure the camera's detector before trusting it (plan Part B), run it in
+trigger-only mode while the Pi keeps polling:
+
+```json
+{"onboard_motion_detection": true, "motion_enabled": true, "motion_upload": false}
+```
+
+The camera then detects and logs triggers (`GET /motion-triggers`) but uploads
+nothing. It reports `motion_upload: false` in its heartbeat and in the
+`camera.requested.motion.upload` field of every frame's metadata. From that, the
+hub knows it is a shadow run (`capture_owners` shows `camera_reports: "shadow"`),
+keeps its own motion poller running, and fetches the camera's triggers every 30 s
+into `motion_triggers.jsonl` beside the captures. The Fleet tab shows each
+camera's trigger count. `server/shadow_report.py` compares the triggers with the
+Pi's bird visits; see the server README. Set `motion_upload` back to `true` to
+end the run (camera-owned capture).
+
+A single capture (`/capture`, `/monitor-frame`) keeps the motion background. Before
+the 7 Dec 2026 firmware, every capture relearned it, so a Pi polling every 2 s kept
+the detector in its 3 s warm-up and it missed nearly every bird. Shadow runs need
+firmware from that date or later.
+
 ### Darkness gate
 
 At night the sensor runs at full exposure and gain, and its noise looks like

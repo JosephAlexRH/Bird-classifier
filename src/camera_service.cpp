@@ -819,6 +819,7 @@ CameraMetadataSnapshot sampleCameraMetadata(const camera_fb_t *frameBuffer) {
   snapshot.requestedFramesize = cfg.framesize;
   snapshot.requestedJpegQuality = cfg.jpegQuality;
   snapshot.requestedMotionEnabled = cfg.motionEnabled;
+  snapshot.requestedMotionUpload = cfg.motionUpload;
   snapshot.requestedMotionOwner = cfg.motionOwner;
   snapshot.requestedMotionThreshold = cfg.motionThreshold;
   snapshot.requestedMotionSensitivity = cfg.motionSensitivity;
@@ -1025,6 +1026,8 @@ String buildCameraMetadata(const CameraMetadataSnapshot &snapshot, const char *s
   JsonObject requestedMotion = requested["motion"].to<JsonObject>();
   requestedMotion["owner"] = motionOwnerName(snapshot.requestedMotionOwner);
   requestedMotion["enabled"] = snapshot.requestedMotionEnabled;
+  // false: the camera only logs triggers (Part B shadow runs) and the Pi may poll it.
+  requestedMotion["upload"] = snapshot.requestedMotionUpload;
   requestedMotion["threshold"] = snapshot.requestedMotionThreshold;
   requestedMotion["sensitivity"] = snapshot.requestedMotionSensitivity;
   requestedMotion["check_ms"] = snapshot.requestedMotionCheckMs;

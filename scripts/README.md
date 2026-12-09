@@ -211,3 +211,16 @@ python3 scripts/exposure_by_hour.py /mnt/bird-backup/birdhub-backup/bird_images/
 
 `--csv rows.csv` also writes one row per capture; `--tz` changes the time zone
 (default `America/New_York`).
+
+## Deleting dark frames
+
+`prune_dark_frames.py` finds Pi-polled frames whose analysis area is darker than
+`--below` (default 20, measured as the hub does) and, with `--apply`, deletes each
+one with its sidecars and crops. Camera uploads, manual captures, empty-scene
+samples and anything with a `.review.json` are kept. Without `--apply` it only
+reports what it would delete, per day.
+
+```powershell
+python scripts\prune_dark_frames.py H:\birdhub-backup\bird_images
+python scripts\prune_dark_frames.py H:\birdhub-backup\bird_images --apply
+```

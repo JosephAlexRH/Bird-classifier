@@ -25,8 +25,9 @@ class HubSettings:
                    "motion_localization_enabled", "motion_triggered"}
     NUMERIC_LIMITS = {'poll_seconds': (.25, 3600), 'detector_threshold': (0, 1),
                       'motion_threshold': (1, 128), 'motion_minimum_area': (1, 1000000),
-                      'empty_sample_seconds': (0, 86400), 'motion_max_regions': (1, MAXIMUM_REGIONS)}
-    WHOLE_NUMBERS = ('motion_threshold', 'motion_minimum_area', 'motion_max_regions')
+                      'empty_sample_seconds': (0, 86400), 'motion_max_regions': (1, MAXIMUM_REGIONS),
+                      'skip_dark_below': (0, 255)}
+    WHOLE_NUMBERS = ('motion_threshold', 'motion_minimum_area', 'motion_max_regions', 'skip_dark_below')
 
     def __init__(self, path: Path, defaults: dict):
         self.path = path
@@ -37,6 +38,9 @@ class HubSettings:
         # Species results are recorded but never used for labels until a species model
         # has passed its field checks (plan A6, Part E).
         self.value.setdefault("species_shadow", True)
+        # Polled frames darker than this (mean 0-255 in the analysis area) are not saved;
+        # 0 saves everything (server/dark_frames.py).
+        self.value.setdefault("skip_dark_below", 20)
         self.value.update({'motion_triggered': True, 'motion_threshold': 20,
                            'motion_minimum_area': 100, 'empty_sample_seconds': 300,
                            'motion_max_regions': 4})
