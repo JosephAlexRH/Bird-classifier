@@ -279,7 +279,8 @@ Config cfg = {
     true,  // camera clock off while a burst uploads
     0.15f, // whole-scene brightness shift treated as lighting, not motion
     30,    // seconds dark (or light) before motion pauses (or resumes)
-    2000,  // check interval while paused for darkness, ms
+    60000, // check interval while paused for darkness, ms (each check wakes the camera)
+    true,  // camera off and Wi-Fi modem sleep between dark checks
     "birdhub.local",  // hub name found by mDNS; server_ip above is the fallback
 };
 
@@ -641,6 +642,7 @@ void loadConfig() {
   if (document.containsKey("motion_dark_check_ms")) {
     cfg.motionDarkCheckMs = constrain(document["motion_dark_check_ms"].as<int>(), 100, 60000);
   }
+  if (document.containsKey("motion_dark_sleep")) cfg.motionDarkSleep = document["motion_dark_sleep"];
   if (document.containsKey("motion_region_min_pixels")) {
     cfg.motionRegionMinPixels = constrain(document["motion_region_min_pixels"].as<int>(), 1,
                                           kMaxMotionRegionMinPixels);
@@ -719,6 +721,7 @@ void loadConfig() {
   Serial.printf("  max_global_shift:    %.2f\n", cfg.motionMaxGlobalShift);
   Serial.printf("  dark luma 2640/5640: %d / %d (hold %d s, check %d ms)\n", cfg.ov2640.motionDarkLuma,
                 cfg.ov5640.motionDarkLuma, cfg.motionDarkHoldS, cfg.motionDarkCheckMs);
+  Serial.printf("  dark sleep:          %s\n", cfg.motionDarkSleep ? "true" : "false");
 }
 
 void saveConfig() {
@@ -776,6 +779,7 @@ void saveConfig() {
   document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
   document["motion_dark_hold_s"] = cfg.motionDarkHoldS;
   document["motion_dark_check_ms"] = cfg.motionDarkCheckMs;
+  document["motion_dark_sleep"] = cfg.motionDarkSleep;
   document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
   document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
   document["motion_max_regions"] = cfg.motionMaxRegions;

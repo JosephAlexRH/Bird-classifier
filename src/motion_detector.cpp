@@ -473,17 +473,21 @@ bool updateDarkGate() {
   switch (darkGate.update(roiLuma, limit, kMotionDarkHysteresis,
                           static_cast<unsigned long>(cfg.motionDarkHoldS) * 1000UL, millis())) {
     case DarkGate::Change::BecameDark:
-      logEvent("motion: too dark (brightness %.0f < %d for %d s); motion paused",
-               roiLuma, limit, cfg.motionDarkHoldS);
+      logEvent("motion: too dark (brightness %.0f < %d for %d s); motion paused%s",
+               roiLuma, limit, cfg.motionDarkHoldS,
+               cfg.motionDarkSleep ? ", camera off between checks" : "");
+      if (cfg.motionDarkSleep) WiFi.setSleep(true);  // modem sleep: most of the radio's draw
       resetMotionReference();
       break;
     case DarkGate::Change::BecameLight:
       logEvent("motion: light back (brightness %.0f > %d for %d s); motion resumes",
                roiLuma, limit + kMotionDarkHysteresis, cfg.motionDarkHoldS);
+      WiFi.setSleep(cfg.wifiPowerSave);
       resetMotionReference();  // the night background is useless in daylight
       break;
     case DarkGate::Change::TurnedOff:
       logEvent("motion: darkness gate off; motion resumes");
+      WiFi.setSleep(cfg.wifiPowerSave);
       resetMotionReference();
       break;
     case DarkGate::Change::None:
@@ -920,6 +924,10 @@ void checkMotion() {
     lastChangedFraction = 0.0f;
     lastDecision = "too_dark";
     clearCameraRuntimeError();
+    // Power the camera down until the next dark check (motion_dark_check_ms, 1 min by
+    // default). The next check wakes it, lets exposure settle for 1.5 s, and measures.
+    // A Pi poll or a preview in between wakes it too.
+    if (cfg.motionDarkSleep) suspendCamera("dark");
     return;
   }
 

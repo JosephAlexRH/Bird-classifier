@@ -91,15 +91,21 @@ class SceneBackgroundTests(unittest.TestCase):
             self.assertFalse(self.poll()['persisted'])
         self.assertTrue(self.service.background.ready)
 
-    def test_reference_restores_after_worker_restart_and_roi_change_invalidates(self):
+    def test_reference_restores_after_restart_survives_roi_change_and_frame_size_invalidates(self):
         self.calibrate()
         self.service = self.make_service()
         self.assertFalse(self.poll()['persisted'])
         self.assertEqual(self.service.background.reason, 'restored_matching_reference')
+        # A redrawn analysis area keeps the background: it covers the whole frame (11 Dec 2026).
         value = json.loads(metadata())
         value['camera']['requested']['motion']['roi'] = {'x': 0, 'y': 0, 'width': .5, 'height': 1}
         self.header = json.dumps(value)
-        self.assertTrue(self.poll()['persisted'])
+        self.poll()
+        self.assertTrue(self.service.background.ready)
+        # A different capture size is a different picture.
+        value['camera']['requested']['capture'] = {'frame_size': {'name': 'QVGA', 'value': 5}}
+        self.header = json.dumps(value)
+        self.poll()
         self.assertFalse(self.service.background.ready)
         self.assertIn('changed', self.service.background.reason)
 

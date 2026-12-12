@@ -268,7 +268,17 @@ brightness of the motion ROI (80×60 grey) on every check:
 
 - Below `sensors.<key>.motion_dark_luma` for `motion_dark_hold_s` seconds: motion
   pauses (decision `too_dark`, serial `motion: too dark ...`) and frames are
-  checked every `motion_dark_check_ms` instead of `motion_check_ms`.
+  checked every `motion_dark_check_ms` (default 60000, one minute) instead of
+  `motion_check_ms`.
+- With `motion_dark_sleep` (default `true`) the camera powers down between those
+  checks (camera clock stopped) and Wi-Fi goes into modem sleep. Each check wakes
+  the camera, lets exposure settle for 1.5 s and measures again. A Pi poll or a
+  preview also wakes it, so the hub stops polling a camera while its own and the
+  camera's darkness gates both say dark. On 9 Dec 2026 two battery cameras lasted
+  about 10.5 h, and almost 6 of those hours were dark; this is the night saving.
+  Cameras that already have a `config.json` on their SD card keep their old
+  `motion_dark_check_ms` (2000) until it is changed:
+  `{"motion_dark_check_ms": 60000, "motion_dark_sleep": true}`.
 - Above the limit + 8 for `motion_dark_hold_s` seconds: motion resumes with a new
   background (`motion: light back ...`).
 

@@ -110,6 +110,32 @@ class StorageLowError(OSError):
 
 
 
+def background_signature(camera_id: str, shape: tuple[int, ...], metadata: dict[str, Any]) -> tuple:
+    """What a learned background depends on: the camera, the frame geometry and the settings
+    that change the picture (frame size and quality, mirror/flip, brightness, contrast,
+    saturation, exposure and white-balance modes).
+
+    Not the camera's boot or its config-file hash, and not the analysis area: the background
+    covers the whole frame. Tying it to those (before 11 Dec 2026) threw a freshly learned
+    background away on every reboot and on any settings write to the camera, such as a new
+    darkness limit or a redrawn analysis area, and it could not come back by itself because
+    isBird called the empty feeder a bird. Moving the camera still needs a new
+    "Learn empty scene".
+    """
+    camera = metadata.get("camera") if isinstance(metadata.get("camera"), dict) else {}
+    capture = ((camera.get("requested") or {}).get("capture") or {})
+    controls = ((camera.get("observed") or {}).get("controls") or {})
+    picture = {
+        "frame_size": (capture.get("frame_size") or {}).get("name") if isinstance(capture.get("frame_size"), dict)
+        else capture.get("frame_size"),
+        "jpeg_quality": capture.get("jpeg_quality"),
+        "sensor": ((camera.get("sensor") or {}).get("pid_hex")),
+        **{key: value for key, value in sorted(controls.items()) if key != "semantic"},
+    }
+    return (camera_id, "background_v2", tuple(int(v) for v in shape),
+            json.dumps(picture, sort_keys=True, separators=(",", ":")))
+
+
 POLL_OWNER_ERROR = ("ESP32 motion_owner must be pi while Pi motion polling is active "
                     "(or firmware with motion_upload false, for a trigger-only shadow run)")
 
@@ -151,6 +177,7 @@ class MotionService:
         empty_sample_seconds: float = 0,
         species_shadow: bool = False,
         skip_dark_below: float = 0,
+        camera_dark: Callable[[], bool] = lambda: False,
         visit_tracker: "VisitTracker | None" = None,
         static_box_filter: bool = True,
         empty_reference_seconds: float = DEFAULT_REFERENCE_INTERVAL_SECONDS,
@@ -192,6 +219,10 @@ class MotionService:
         self.species_shadow = species_shadow
         # Stop saving (and analysing) polled frames while the scene is dark; 0 = off.
         self.skip_dark_below = float(skip_dark_below)
+        # The camera's own darkness gate (heartbeat). While both agree it is dark the hub
+        # stops polling: every poll would wake a camera that powers down at night.
+        self.camera_dark = camera_dark
+        self.polls_skipped_dark = 0
         self._dark_gate = DarkGate()
         self.last_luma: float | None = None
         self.frames_dark_skipped = 0
@@ -351,15 +382,12 @@ class MotionService:
                 output.write(image)
             rgb = decode_rgb(temporary_path)
             gray = rgb_to_gray(rgb)
-            config_hash = ((metadata.get("device") or {}).get("config") or {}).get("file_sha256")
-            signature = (
-                camera_id, boot_id, gray.shape,
-                json.dumps(static_roi, sort_keys=True, separators=(",", ":")), config_hash,
-            )
-            if self.static_boxes is not None and self.scene_signature not in (None, signature):
-                self.static_boxes.clear()  # camera settings or ROI changed: the scenery boxes are stale
+            signature = background_signature(camera_id, gray.shape, metadata)
+            static_key = (signature, json.dumps(static_roi, sort_keys=True, separators=(",", ":")))
+            if self.static_boxes is not None and self.scene_signature not in (None, static_key):
+                self.static_boxes.clear()  # picture or ROI changed: the scenery boxes are stale
             self.background.configure_scene(signature)
-            self.scene_signature = signature
+            self.scene_signature = static_key
             if self.background.phase == 'learning':
                 if shutil.disk_usage(self.store.root).free < 256 * 1024 * 1024:
                     raise OSError('Calibration paused: less than 256 MiB free storage.')
@@ -561,6 +589,9 @@ class MotionService:
             delay = next_due - self.monotonic()
             if delay > 0 and self._stop.wait(delay):
                 break
+            if self._night_pause():
+                next_due = self.monotonic() + DARK_POLL_SECONDS
+                continue
             try:
                 self.process_once()
                 backoff = 1.0
@@ -651,10 +682,24 @@ class MotionService:
         with self._state_lock:
             self.inference_skipped += 1
 
+    def _night_pause(self) -> bool:
+        """True while the hub's and the camera's darkness gates both say dark."""
+        try:
+            pause = self._dark_gate.dark and bool(self.camera_dark())
+        except Exception:  # noqa: BLE001 - a broken callback must not stop capture
+            pause = False
+        if pause:
+            with self._state_lock:
+                self.polls_skipped_dark += 1
+        return pause
+
     def _collection_capture_loop(self) -> None:
         backoff = self.poll_seconds
         while not self._stop.is_set():
             started = self.monotonic()
+            if self._night_pause():
+                self._stop.wait(DARK_POLL_SECONDS)
+                continue
             try:
                 self._collection_capture_once()
                 backoff = DARK_POLL_SECONDS if self._dark_gate.dark else self.poll_seconds
@@ -797,6 +842,7 @@ class MotionService:
                 "dark": self._dark_gate.dark,
                 "last_luma": self.last_luma,
                 "frames_dark_skipped": self.frames_dark_skipped,
+                "polls_skipped_dark": self.polls_skipped_dark,
                 "failures": self.failures,
                 "last_error": self.last_error,
                 "collection_mode": self.collection_mode,

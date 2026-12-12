@@ -318,6 +318,7 @@ String configJson() {
   document["motion_max_global_shift"] = cfg.motionMaxGlobalShift;
   document["motion_dark_hold_s"] = cfg.motionDarkHoldS;
   document["motion_dark_check_ms"] = cfg.motionDarkCheckMs;
+  document["motion_dark_sleep"] = cfg.motionDarkSleep;
   document["motion_region_min_pixels"] = cfg.motionRegionMinPixels;
   document["motion_region_merge_gap"] = cfg.motionRegionMergeGap;
   document["motion_max_regions"] = cfg.motionMaxRegions;
@@ -710,6 +711,10 @@ bool validConfig(const JsonDocument &document, String &error) {
       return false;
     }
   }
+  if (document.containsKey("motion_dark_sleep") && !document["motion_dark_sleep"].is<bool>()) {
+    error = "motion_dark_sleep must be true or false";
+    return false;
+  }
   if (document.containsKey("motion_region_min_pixels")) {
     const int value = document["motion_region_min_pixels"] | -1;
     if (!document["motion_region_min_pixels"].is<int>() || value < 1 ||
@@ -892,6 +897,7 @@ void applyConfig(const JsonDocument &document) {
   }
   if (document.containsKey("motion_dark_hold_s")) cfg.motionDarkHoldS = document["motion_dark_hold_s"];
   if (document.containsKey("motion_dark_check_ms")) cfg.motionDarkCheckMs = document["motion_dark_check_ms"];
+  if (document.containsKey("motion_dark_sleep")) cfg.motionDarkSleep = document["motion_dark_sleep"];
   if (document.containsKey("motion_region_min_pixels")) {
     cfg.motionRegionMinPixels = document["motion_region_min_pixels"];
   }

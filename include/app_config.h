@@ -87,6 +87,9 @@ struct Config {
   // motion pauses or resumes, and while paused frames are checked this often.
   int motionDarkHoldS;
   int motionDarkCheckMs;
+  // While dark: power the camera down between checks and put Wi-Fi in modem sleep.
+  // A camera on batteries spent ~6 of its ~10.5 hours dark doing nothing (9 Dec 2026).
+  bool motionDarkSleep;
   // Hub name looked up on the network (see hub_locator.h); serverIp is the fallback.
   // Keep this the last member: cfg is initialized positionally in app_config.cpp.
   char serverHost[64];

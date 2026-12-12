@@ -78,6 +78,7 @@ constexpr size_t kMaximumRegisterDumpBytes =
 
 uint64_t framesSinceBoot = 0;
 bool cameraPowered = false;
+bool quietPowerCycle = false;  // the last power-down was a dark-check nap
 bool cachedSensorIdentityValid = false;
 uint16_t cachedSensorPid = 0;
 uint8_t cachedSensorVersion = 0;
@@ -1234,7 +1235,10 @@ bool wakeCamera() {
     esp_camera_fb_return(frameBuffer);
   }
   lastCameraUseMs = millis();
-  logEvent("camera: powered up in %lu ms", static_cast<unsigned long>(millis() - started));
+  if (!quietPowerCycle) {
+    logEvent("camera: powered up in %lu ms", static_cast<unsigned long>(millis() - started));
+  }
+  quietPowerCycle = false;
   return true;
 }
 
@@ -1258,7 +1262,9 @@ bool suspendCamera(const char *reason) {
 #endif  // Freenove S3: no PWDN line; without XCLK the sensor stops
   cameraPowered = false;
   unlockCamera();
-  logEvent("camera: powered down (%s)", reason);
+  // Dark-check naps happen once a minute all night: not worth an event line each.
+  quietPowerCycle = strcmp(reason, "dark") == 0;
+  if (!quietPowerCycle) logEvent("camera: powered down (%s)", reason);
   return true;
 }
 

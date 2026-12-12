@@ -952,7 +952,8 @@ def create_app(
             motion_triggered=hub_settings.value['motion_triggered'],
             empty_sample_seconds=hub_settings.value['empty_sample_seconds'],
             **({"species_shadow": True} if hub_settings.value["species_shadow"] else {}),
-            **({"skip_dark_below": hub_settings.value["skip_dark_below"]}
+            **({"skip_dark_below": hub_settings.value["skip_dark_below"],
+                "camera_dark": lambda camera_id=camera["id"]: reported_dark.get(camera_id, False)}
                if hub_settings.value["skip_dark_below"] else {}),
             **({"visit_tracker": visit_tracker} if visit_tracker is not None else {}),
             **({"static_box_filter": False} if not static_box_filter else {}),
@@ -1859,6 +1860,10 @@ def create_app(
                 "mean_processing_ms": counts.get("mean_processing_ms"),
                 "visits": visit.get("visits", 0),
                 "camera_triggers": trigger_counts.get(camera_id),
+                "background": ({"ready": bool(service.get("background_ready")),
+                                "phase": (service.get("background_calibration") or {}).get("phase"),
+                                "reason": (service.get("background_calibration") or {}).get("reason")}
+                               if "background_ready" in service else None),
                 "capture_owner": reported_owners.get(camera_id),
                 "visits_auto": visit.get("auto", 0),
                 "visits_review": visit.get("review", 0),

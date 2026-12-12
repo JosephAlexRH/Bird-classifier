@@ -176,7 +176,9 @@ class PiMotionTests(unittest.TestCase):
             self.assertTrue(results[3]["persisted"])
             self.assertFalse(results[4]["persisted"])
 
-    def test_restart_identity_resets_background(self):
+    def test_camera_reboot_restores_the_saved_background(self):
+        # A new boot id no longer discards the background (11 Dec 2026): the saved
+        # reference for the same picture settings is restored.
         frame = np.full((120, 160, 3), 50, np.uint8)
         headers = iter([metadata(), metadata(), json.dumps({**json.loads(metadata()), "device": {"camera_id": "esp32-aabbcc", "boot_id": "boot-2", "clock": {}}})])
         engine = FakeEngine([{"status": "complete", "is_bird": False, "bird_probability": .1, "bird_threshold": .8}] * 3)
@@ -188,10 +190,11 @@ class PiMotionTests(unittest.TestCase):
                 monotonic=iter([0, 1, 2]).__next__,
             )
             service.process_once(); service.process_once()
-            epoch = service.background.epoch
+            self.assertTrue(service.background.ready)
             service.process_once()
-            self.assertNotEqual(service.background.epoch, epoch)
-            self.assertEqual(service.background.sample_count, 1)
+            self.assertTrue(service.background.ready)
+            self.assertEqual(service.background.reason, "restored_matching_reference")
+            self.assertEqual(service.boot_id, "boot-2")
 
     def test_firmware_owned_frame_is_rejected(self):
         frame = np.full((120, 160, 3), 50, np.uint8)

@@ -879,6 +879,14 @@ the daytime rate (~230 MB/h). `scripts/prune_dark_frames.py` clears dark frames
 saved before this: dry run by default, `--apply` to delete. It leaves camera
 uploads and reviewed frames alone.
 
+**The learned background is kept** through camera reboots (a battery swap),
+settings writes to the camera and a redrawn analysis area. Only a different
+picture discards it: another frame size or JPEG quality, mirror or flip,
+brightness, contrast or saturation, or the exposure and white-balance modes.
+Moving a camera still needs **Learn empty scene** again. Until a camera has a
+background, its Fleet row says "background not learned". Every frame then goes to
+isBird, which on 7–9 Dec 2026 called the empty feeders birds all day.
+
 Camera acquisition runs independently from detector
 inference at `--motion-poll-seconds` (two seconds is a starting point, not a
 guaranteed rate). Every acquired JPEG and its original acquisition sidecar are
